@@ -1,0 +1,20 @@
+services:
+  dq:
+    build: .
+    image: dq-observability:latest
+    working_dir: /app
+    # Starts as root only to create a passwd entry, then runs the command as the host user
+    # (see scripts/docker-entrypoint.sh).
+    entrypoint: ["bash", "/app/scripts/docker-entrypoint.sh"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST_UID: ${HOST_UID:-1000}
+      HOST_GID: ${HOST_GID:-1000}
+      SPARK_DRIVER_MEMORY: ${SPARK_DRIVER_MEMORY:-6g}
+      SPARK_LOCAL_CORES: ${SPARK_LOCAL_CORES:-4}
+    volumes:
+      - .:/app
+    ports:
+      - "4040:4040" # Spark UI, only reachable while a Spark job is running

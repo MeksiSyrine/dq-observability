@@ -1,0 +1,29 @@
+# Data (several GB, never commit)
+data/*
+!data/.gitkeep
+
+# Secrets
+.env
+
+# Generated outputs
+exports/*
+!exports/.gitkeep
+results/*
+!results/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+
+# Spark
+spark-warehouse/
+metastore_db/
+derby.log
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+*:Zone.Identifier

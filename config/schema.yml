@@ -1,0 +1,55 @@
+# Expected schema of the raw US Accidents CSV ("data contract").
+#   source:   column name in the Kaggle CSV
+#   name:     clean snake_case name used everywhere in this project
+#             (Parquet rejects names such as "Distance(mi)")
+#   type:     EXPECTED logical type, used by the conformity rules and schema-drift checks
+#             (the bronze Parquet layer stores everything as string, see docs/00)
+#
+# Written from the dataset documentation: Day 2 profiling must confirm it against the real header.
+columns:
+  - {source: ID, name: id, type: string}
+  - {source: Source, name: source, type: string}
+  - {source: Severity, name: severity, type: int}
+  - {source: Start_Time, name: start_time, type: timestamp}
+  - {source: End_Time, name: end_time, type: timestamp}
+  - {source: Start_Lat, name: start_lat, type: double}
+  - {source: Start_Lng, name: start_lng, type: double}
+  - {source: End_Lat, name: end_lat, type: double}
+  - {source: End_Lng, name: end_lng, type: double}
+  - {source: Distance(mi), name: distance_mi, type: double}
+  - {source: Description, name: description, type: string}
+  - {source: Street, name: street, type: string}
+  - {source: City, name: city, type: string}
+  - {source: County, name: county, type: string}
+  - {source: State, name: state, type: string}
+  - {source: Zipcode, name: zipcode, type: string}
+  - {source: Country, name: country, type: string}
+  - {source: Timezone, name: timezone, type: string}
+  - {source: Airport_Code, name: airport_code, type: string}
+  - {source: Weather_Timestamp, name: weather_timestamp, type: timestamp}
+  - {source: Temperature(F), name: temperature_f, type: double}
+  - {source: Wind_Chill(F), name: wind_chill_f, type: double}
+  - {source: Humidity(%), name: humidity_pct, type: double}
+  - {source: Pressure(in), name: pressure_in, type: double}
+  - {source: Visibility(mi), name: visibility_mi, type: double}
+  - {source: Wind_Direction, name: wind_direction, type: string}
+  - {source: Wind_Speed(mph), name: wind_speed_mph, type: double}
+  - {source: Precipitation(in), name: precipitation_in, type: double}
+  - {source: Weather_Condition, name: weather_condition, type: string}
+  - {source: Amenity, name: amenity, type: boolean}
+  - {source: Bump, name: bump, type: boolean}
+  - {source: Crossing, name: crossing, type: boolean}
+  - {source: Give_Way, name: give_way, type: boolean}
+  - {source: Junction, name: junction, type: boolean}
+  - {source: No_Exit, name: no_exit, type: boolean}
+  - {source: Railway, name: railway, type: boolean}
+  - {source: Roundabout, name: roundabout, type: boolean}
+  - {source: Station, name: station, type: boolean}
+  - {source: Stop, name: stop, type: boolean}
+  - {source: Traffic_Calming, name: traffic_calming, type: boolean}
+  - {source: Traffic_Signal, name: traffic_signal, type: boolean}
+  - {source: Turning_Loop, name: turning_loop, type: boolean}
+  - {source: Sunrise_Sunset, name: sunrise_sunset, type: string}
+  - {source: Civil_Twilight, name: civil_twilight, type: string}
+  - {source: Nautical_Twilight, name: nautical_twilight, type: string}
+  - {source: Astronomical_Twilight, name: astronomical_twilight, type: string}

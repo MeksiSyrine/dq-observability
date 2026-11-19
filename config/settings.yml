@@ -1,0 +1,17 @@
+# Central settings. Paths are relative to the project root.
+dataset:
+  name: US Accidents (2016-2023)
+  kaggle_slug: sobhanmoosavi/us-accidents
+  time_column: start_time # event time used to order records and cut micro-batches
+
+paths:
+  raw_dir: data/raw
+  parquet_dir: data/bronze/accidents
+  exports_dir: exports
+  results_dir: results
+
+spark:
+  # Overridden by the SPARK_LOCAL_CORES / SPARK_DRIVER_MEMORY environment variables.
+  local_cores: 4
+  driver_memory: 6g
+  shuffle_partitions: 16
