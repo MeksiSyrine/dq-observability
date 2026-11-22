@@ -15,6 +15,13 @@ Evaluation scope (justified in docs/02):
 
 Spark jobs per batch: one wide aggregation for every row-level rule, plus one aggregation for
 the uniqueness rules (which need distinct counts). Never one scan per rule.
+
+Besides the per-rule counts, each batch reports:
+  * coverage = evaluated_count / (batch_row_count × columns of the rule): the share of the batch
+    a rule actually judged. A conformity of 1.0 evaluated on 10% of the rows says little.
+  * records_affected per dimension: records violating at least one rule of the dimension.
+    Summing failed_count would count a record once per rule it breaks. It is reported, never
+    scored on (see compute_scores).
 """
 from __future__ import annotations
 
@@ -52,8 +59,22 @@ RESULT_SCHEMA = StructType(
         StructField("evaluated_count", LongType(), False),
         StructField("failed_count", LongType(), False),
         StructField("conformity_rate", DoubleType(), False),
+        StructField("batch_row_count", LongType(), False),
+        StructField("coverage", DoubleType(), False),
     ]
 )
+
+UNIQUENESS_TYPES = frozenset({"unique", "unique_row"})
+
+
+@dataclass(frozen=True)
+class BatchEvaluation:
+    results: DataFrame  # one row per rule, RESULT_SCHEMA
+    batch_row_count: int
+    # dimension -> records violating at least one of its rules
+    records_affected: dict[str, int]
+    # dimensions whose records_affected is a lower bound (see _evaluate_uniqueness)
+    records_affected_lower_bound: tuple[str, ...]
 
 
 class CatalogueError(ValueError):
@@ -257,14 +278,28 @@ def _row_level_conditions(rule: Rule) -> list[tuple[Column, Column]]:
     return pairs
 
 
-def _evaluate_row_level(df: DataFrame, rules: list[Rule]) -> dict[str, tuple[int, int]]:
-    """Every row-level rule in a single wide aggregation (one Spark job)."""
-    if not rules:
-        return {}
-    exprs = []
+def _evaluate_row_level(
+    df: DataFrame, rules: list[Rule]
+) -> tuple[int, dict[str, tuple[int, int]], dict[str, int]]:
+    """Every row-level rule in a single wide aggregation (one Spark job).
+
+    Returns (batch_row_count, {rule_id: (evaluated, failed)}, {dimension: records_affected}).
+    """
+    exprs = [F.count(F.lit(1)).alias("rows")]
+    # A NULL failure condition (expression on an unreadable value) is not a failure; coalescing
+    # keeps it from turning the dimension-level OR into NULL.
+    failed_by_dimension: dict[str, list[Column]] = {}
     for i, rule in enumerate(rules):
         for j, (evaluated, failed) in enumerate(_row_level_conditions(rule)):
             exprs += [_count(evaluated).alias(f"{i}|{j}|e"), _count(failed).alias(f"{i}|{j}|f")]
+            failed_by_dimension.setdefault(rule.dimension, []).append(F.coalesce(failed, F.lit(False)))
+    dims = list(failed_by_dimension)
+    for k, d in enumerate(dims):
+        any_failed = failed_by_dimension[d][0]
+        for cond in failed_by_dimension[d][1:]:
+            any_failed = any_failed | cond
+        exprs.append(_count(any_failed).alias(f"dim{k}"))
+
     row = df.agg(*exprs).first().asDict()
 
     counts = {}
@@ -274,7 +309,8 @@ def _evaluate_row_level(df: DataFrame, rules: list[Rule]) -> dict[str, tuple[int
             sum(row[f"{i}|{j}|e"] for j in range(n)),
             sum(row[f"{i}|{j}|f"] for j in range(n)),
         )
-    return counts
+    affected = {d: row[f"dim{k}"] for k, d in enumerate(dims)}
+    return row["rows"], counts, affected
 
 
 def _row_hash_columns(df: DataFrame, rule: Rule) -> list[str]:
@@ -316,18 +352,38 @@ def conformity_rate(evaluated: int, failed: int) -> float:
     return 1.0 if evaluated == 0 else 1.0 - failed / evaluated
 
 
-def evaluate(df: DataFrame, catalogue: Catalogue, batch_id: str) -> DataFrame:
-    """Evaluate every rule of the catalogue on one batch.
+def coverage(evaluated: int, batch_row_count: int, cells_per_row: int = 1) -> float:
+    """Share of the batch's cells a rule judged. An empty batch has nothing covered: 0.0."""
+    cells = batch_row_count * cells_per_row
+    return 0.0 if cells == 0 else evaluated / cells
 
-    Returns a small Spark DataFrame, one row per rule, with RESULT_SCHEMA columns.
-    """
-    row_rules = [r for r in catalogue.rules if r.type not in ("unique", "unique_row")]
-    uniq_rules = [r for r in catalogue.rules if r.type in ("unique", "unique_row")]
+
+def _cells_per_row(rule: Rule) -> int:
+    # Multi-column rules are evaluated cell by cell (e.g. 13 boolean flags): without this,
+    # their coverage would read 13.0.
+    return len(rule.columns) if rule.type in COLUMN_RULE_TYPES else 1
+
+
+def evaluate_batch(df: DataFrame, catalogue: Catalogue, batch_id: str) -> BatchEvaluation:
+    """Evaluate every rule of the catalogue on one batch (two Spark jobs)."""
+    row_rules = [r for r in catalogue.rules if r.type not in UNIQUENESS_TYPES]
+    uniq_rules = [r for r in catalogue.rules if r.type in UNIQUENESS_TYPES]
 
     log.info("Batch %s: %d row-level rules in one aggregation", batch_id, len(row_rules))
-    counts = _evaluate_row_level(df, row_rules)
+    row_count, counts, affected = _evaluate_row_level(df, row_rules)
     log.info("Batch %s: %d uniqueness rules", batch_id, len(uniq_rules))
     counts.update(_evaluate_uniqueness(df, uniq_rules))
+
+    # Uniqueness failures are surplus copies, which cannot be OR-ed row by row in the wide
+    # aggregation. The largest rule count is a lower bound of the union, and is exact for the
+    # project catalogue: a full-row duplicate is also an id duplicate whenever the id is present.
+    lower_bound = []
+    for d in catalogue.dimensions:
+        uniq = [counts[r.id][1] for r in uniq_rules if r.dimension == d]
+        if uniq:
+            affected[d] = max([affected.get(d, 0), *uniq])
+            lower_bound.append(d)
+        affected.setdefault(d, 0)
 
     rows = []
     for rule in catalogue.rules:  # keep catalogue order
@@ -341,9 +397,21 @@ def evaluate(df: DataFrame, catalogue: Catalogue, batch_id: str) -> DataFrame:
                 int(evaluated),
                 int(failed),
                 float(conformity_rate(evaluated, failed)),
+                int(row_count),
+                float(coverage(evaluated, row_count, _cells_per_row(rule))),
             )
         )
-    return df.sparkSession.createDataFrame(rows, RESULT_SCHEMA)
+    return BatchEvaluation(
+        results=df.sparkSession.createDataFrame(rows, RESULT_SCHEMA),
+        batch_row_count=int(row_count),
+        records_affected={d: int(affected[d]) for d in catalogue.dimensions},
+        records_affected_lower_bound=tuple(lower_bound),
+    )
+
+
+def evaluate(df: DataFrame, catalogue: Catalogue, batch_id: str) -> DataFrame:
+    """Per-rule results of one batch: a small Spark DataFrame with RESULT_SCHEMA columns."""
+    return evaluate_batch(df, catalogue, batch_id).results
 
 
 # --------------------------------------------------------------------------- scoring
@@ -357,6 +425,9 @@ def compute_scores(results: DataFrame, catalogue: Catalogue) -> dict:
         score_global    = Σ weight(d) × score_dimension(d)   over the dimensions d
 
     Scores are in [0, 1]. Returns {"batch_id", "dimensions": {dim: score}, "global_score"}.
+
+    records_affected is deliberately not used here: a record-level score would let one optional,
+    mostly absent column (e.g. a weather sensor) drag a whole dimension to near zero.
     """
     rows = results.select("batch_id", "rule_id", "severity", "conformity_rate").collect()
     batches = {r["batch_id"] for r in rows}

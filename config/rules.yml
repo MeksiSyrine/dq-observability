@@ -31,7 +31,7 @@ severity_weights: {critical: 3, major: 2, minor: 1}
 #   in_set       present value belongs to `values`
 #   range        present, readable value lies within [min, max]
 #   regex        present value matches `pattern` (full match)
-#   castable     present value casts to `type` without becoming null
+#   castable     present value casts to the type named by `cast_to`, without becoming null
 #   expression   arbitrary Spark SQL boolean; rows where it is false fail.
 #                `scope` (optional) restricts which rows are evaluated.
 rules:
@@ -52,6 +52,13 @@ rules:
   - {id: COMP_TEMPERATURE, dimension: completeness, severity: minor,    type: not_null, column: temperature_f}
   - {id: COMP_VISIBILITY,  dimension: completeness, severity: minor,    type: not_null, column: visibility_mi}
   - {id: COMP_HUMIDITY,    dimension: completeness, severity: minor,    type: not_null, column: humidity_pct}
+  # Measured on the real data: precipitation_in is 90.0% missing in 2017-06 and 3.5% in
+  # 2022-06. Without these rules the range rules on the same columns report conformity 1.0
+  # on a small fraction of the batch and the absence itself goes unmeasured.
+  - {id: COMP_END_LAT,       dimension: completeness, severity: minor, type: not_null, column: end_lat}
+  - {id: COMP_END_LNG,       dimension: completeness, severity: minor, type: not_null, column: end_lng}
+  - {id: COMP_PRECIPITATION, dimension: completeness, severity: minor, type: not_null, column: precipitation_in}
+  - {id: COMP_WIND_CHILL,    dimension: completeness, severity: minor, type: not_null, column: wind_chill_f}
 
   # ---------- Uniqueness ---------------------------------------------------
   - {id: UNIQ_ID,  dimension: uniqueness, severity: critical, type: unique, column: id}
@@ -75,7 +82,7 @@ rules:
   - {id: VAL_VISIBILITY, dimension: validity, severity: minor,    type: range,  column: visibility_mi,  min: 0.0,   max: 100.0}
   - {id: VAL_WIND_SPEED, dimension: validity, severity: minor,    type: range,  column: wind_speed_mph, min: 0.0,   max: 250.0}
   - {id: VAL_PRECIP,     dimension: validity, severity: minor,    type: range,  column: precipitation_in, min: 0.0, max: 30.0}
-  - {id: VAL_DISTANCE,   dimension: validity, severity: minor,    type: range,  column: distance_mi,    min: 0.0,   max: 500.0}
+  - {id: VAL_DISTANCE,   dimension: validity, severity: minor,    type: range,  column: distance_mi,    min: 0.0,   max: 100.0}
 
   # ---------- Consistency (cross-field) ------------------------------------
   - id: CONS_END_AFTER_START

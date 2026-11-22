@@ -14,11 +14,14 @@ from pyspark.sql.types import StringType, StructField, StructType
 from common.config import CONFIG_DIR
 from rules.engine import (
     RESULT_SCHEMA,
+    coverage,
+    evaluate_batch,
     CatalogueError,
     compute_scores,
     evaluate,
     load_catalogue,
 )
+from rules.run import batch_id_for, format_summary, run_rules
 
 COLUMNS = [
     "id", "start_time", "end_time", "start_lat", "severity", "state", "zipcode",
@@ -46,7 +49,7 @@ CLEAN = {
 
 # row index -> overridden values. One defect family per row, so counts don't interfere.
 DEFECTS = {
-    0: {"id": None},                              # id missing (null)
+    0: {"id": None, "zipcode": None},            # id and zip missing: 2 completeness rules, 1 record
     1: {"id": "  "},                              # id missing (blank)
     2: {"id": "A-3"},                             # duplicate id with row 3
     3: {"end_lng": None},                         # end_lat without end_lng
@@ -72,7 +75,7 @@ EXPECTED = {
     # not_null evaluates every row
     "COMP_ID": (TOTAL, 2),                  # rows 0, 1
     "COMP_START_TIME": (TOTAL, 1),          # row 5
-    "COMP_ZIPCODE": (TOTAL, 1),             # row 17
+    "COMP_ZIPCODE": (TOTAL, 2),             # rows 0, 17
     # unique: 20 present ids, 17 distinct (A-2 replaced by A-3, A-19 three times)
     "UNIQ_ID": (TOTAL - 2, 3),
     # unique_row: 20 distinct rows + 2 copies; partition columns are ignored
@@ -84,13 +87,26 @@ EXPECTED = {
     "CONF_LAT": (TOTAL - 1, 1),             # skips row 10; fails row 9
     "CONF_SEVERITY": (TOTAL, 1),            # row 12 ("5" is castable)
     "CONF_STATE_CODE": (TOTAL, 2),          # rows 13, 14
-    "CONF_ZIPCODE": (TOTAL - 1, 1),         # skips row 17; fails row 16
+    "CONF_ZIPCODE": (TOTAL - 2, 1),         # skips rows 0, 17; fails row 16
     "CONF_BOOLEANS": (2 * TOTAL - 1, 2),    # cell level; skips blank bump of row 17
     # scope excludes row 5; expression is NULL on row 4 (unreadable) -> skipped
     "CONS_END_AFTER_START": (TOTAL - 2, 1),  # row 6
     "CONS_DURATION": (TOTAL - 2, 1),         # row 7
     "CONS_END_COORDINATES": (TOTAL, 1),      # row 3
     "CONS_WIND_CHILL": (TOTAL - 1, 1),       # scope excludes row 16; fails row 15
+}
+
+# dimension -> records violating at least one rule of the dimension
+EXPECTED_AFFECTED = {
+    # rows 0, 1 (COMP_ID), 5 (COMP_START_TIME), 0, 17 (COMP_ZIPCODE): row 0 counted once.
+    # Summing failed_count would give 5.
+    "completeness": 4,
+    "validity": 3,       # rows 8, 11, 12
+    "consistency": 4,    # rows 3, 6, 7, 15
+    # rows 4, 9, 12, 13, 14, 16, 18 -- row 18 has two bad boolean cells, counted once (sum: 8)
+    "conformity": 7,
+    # surplus copies: one extra A-3 and two extra A-19; the two A-19 row copies are among them
+    "uniqueness": 3,
 }
 
 CATALOGUE_YAML = textwrap.dedent(
@@ -201,7 +217,7 @@ def results(df, catalogue):
 
 def test_project_catalogue_is_valid():
     cat = load_catalogue(CONFIG_DIR / "rules.yml")
-    assert len(cat.rules) == 45
+    assert len(cat.rules) == 49
     assert set(cat.dimensions) == {"completeness", "validity", "uniqueness", "consistency", "conformity"}
     booleans = next(r for r in cat.rules if r.id == "CONF_BOOLEANS")
     assert len(booleans.columns) == 13
@@ -305,3 +321,107 @@ def test_scores_reject_several_batches(df, catalogue, results):
     other = evaluate(df, catalogue, batch_id="2021-02")
     with pytest.raises(ValueError, match="one batch"):
         compute_scores(results.unionByName(other), catalogue)
+
+
+# --------------------------------------------------------------------------- CLI (rules.run)
+
+
+def test_batch_id():
+    assert batch_id_for(2022, 6) == "2022-06"
+    assert batch_id_for(None, None) == "all"
+
+
+def test_run_rules_writes_outputs(df, catalogue, tmp_path):
+    import csv
+    import json
+
+    document = run_rules(df, catalogue, "2021-01", tmp_path)
+
+    with open(tmp_path / "rule_results.csv", encoding="utf-8") as f:
+        written = {r["rule_id"]: (int(r["evaluated_count"]), int(r["failed_count"]))
+                   for r in csv.DictReader(f)}
+    assert written == EXPECTED
+
+    scores = json.loads((tmp_path / "scores.json").read_text(encoding="utf-8"))
+    assert scores["batch_id"] == "2021-01"
+    assert set(scores["dimensions"]) == set(catalogue.dimensions)
+    assert scores["global_score"] == pytest.approx(document["global_score"])
+    assert scores["rules_failing"] == sum(1 for _, f in EXPECTED.values() if f > 0)
+    assert "evaluation_seconds" in scores and "rule_results" not in scores
+
+    summary = format_summary(document, catalogue)
+    assert "Global score" in summary
+    failures_section = summary[summary.index("Rules with failures"):summary.index("Low coverage")]
+    assert "VAL_COUNTRY" not in failures_section  # no failures -> not listed there
+    # Sorted by failures: UNIQ_ID (3) comes before every rule with 1 failure.
+    assert summary.index("UNIQ_ID") < summary.index("CONF_LAT")
+
+
+# --------------------------------------------------------------------------- coverage, records
+
+
+def test_project_catalogue_measures_sparse_columns():
+    cat = load_catalogue(CONFIG_DIR / "rules.yml")
+    not_null = {r.columns[0]: r for r in cat.rules if r.type == "not_null"}
+    for column in ("end_lat", "end_lng", "precipitation_in", "wind_chill_f"):
+        assert not_null[column].dimension == "completeness"
+        assert not_null[column].severity == "minor"
+
+
+def test_coverage(results):
+    rows = {r["rule_id"]: r for r in results.collect()}
+    for rule_id, (evaluated, _) in EXPECTED.items():
+        assert rows[rule_id]["batch_row_count"] == TOTAL
+        cells = 2 * TOTAL if rule_id == "CONF_BOOLEANS" else TOTAL  # cell level over 2 columns
+        assert rows[rule_id]["coverage"] == pytest.approx(evaluated / cells), rule_id
+    assert rows["COMP_ID"]["coverage"] == 1.0
+    assert rows["VAL_LAT"]["coverage"] == pytest.approx(20 / 22)
+    # conformity 1.0 judged on nothing: exactly the case coverage exists to expose
+    assert rows["VAL_COUNTRY"]["conformity_rate"] == 1.0
+    assert rows["VAL_COUNTRY"]["coverage"] == 0.0
+    assert all(0.0 <= r["coverage"] <= 1.0 for r in rows.values())
+
+
+def test_coverage_of_empty_batch():
+    assert coverage(0, 0) == 0.0
+    assert coverage(5, 10, cells_per_row=2) == 0.25
+
+
+def test_records_affected(df, catalogue):
+    evaluation = evaluate_batch(df, catalogue, batch_id="2021-01")
+    assert evaluation.batch_row_count == TOTAL
+    assert evaluation.records_affected == EXPECTED_AFFECTED
+    assert evaluation.records_affected_lower_bound == ("uniqueness",)
+
+    # Not a sum of rule failures: the record breaking two completeness rules counts once.
+    completeness_failures = sum(
+        f for rid, (_, f) in EXPECTED.items() if rid.startswith("COMP_")
+    )
+    assert completeness_failures == 5
+    assert evaluation.records_affected["completeness"] == 4
+
+
+def test_records_affected_do_not_change_scores(results, catalogue):
+    """Scores stay severity-weighted means of conformity rates, not record-level rates."""
+    scores = compute_scores(results, catalogue)
+    # COMP_ID critical 2/22, COMP_START_TIME critical 1/22, COMP_ZIPCODE minor 2/22
+    completeness = (3 * (1 - 2 / 22) + 3 * (1 - 1 / 22) + 1 * (1 - 2 / 22)) / 7
+    assert scores["dimensions"]["completeness"] == pytest.approx(completeness)
+    assert scores["dimensions"]["completeness"] != pytest.approx(1 - 4 / 22)
+
+
+def test_run_rules_reports_coverage_and_records(df, catalogue, tmp_path):
+    import json
+
+    document = run_rules(df, catalogue, "2021-01", tmp_path)
+    scores = json.loads((tmp_path / "scores.json").read_text(encoding="utf-8"))
+    assert scores["batch_row_count"] == TOTAL
+    assert scores["records_affected"] == EXPECTED_AFFECTED
+    assert scores["records_affected_lower_bound"] == ["uniqueness"]
+    assert scores["rules_low_coverage"] == ["VAL_COUNTRY"]
+
+    summary = format_summary(document, catalogue)
+    low_section = summary[summary.index("Low coverage"):]
+    assert "VAL_COUNTRY" in low_section  # flagged although it has no failure
+    assert "<- low coverage" in low_section
+    assert ">=3" in summary  # uniqueness records_affected shown as a lower bound

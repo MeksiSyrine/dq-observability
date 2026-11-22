@@ -109,6 +109,18 @@ def profile_columns(df: DataFrame, total: int) -> list[dict]:
     return sorted(rows, key=lambda r: r["missing_rate"] or 0, reverse=True)
 
 
+# Placeholder substituted for NULL before hashing a row. Spark's hash functions skip nulls
+# entirely, so xxhash64(NULL, 'x') and xxhash64('x', NULL) return the same value and two rows
+# that differ only in *which* column is null would be counted as duplicates. The marker uses
+# control characters so it cannot collide with a real value.
+NULL_MARKER = "\u0000__NULL__\u0000"
+
+
+def row_hash(columns: list[str]):
+    """64-bit hash of a row, null-safe (see NULL_MARKER)."""
+    return F.xxhash64(*[F.coalesce(F.col(c), F.lit(NULL_MARKER)) for c in columns])
+
+
 def profile_duplicates(df: DataFrame, total: int, id_column: str = "id") -> dict:
     """Duplicate identifiers and duplicate full rows.
 
@@ -118,7 +130,7 @@ def profile_duplicates(df: DataFrame, total: int, id_column: str = "id") -> dict
     cols = _source_columns(df)
     agg = df.agg(
         F.countDistinct(F.col(id_column)).alias("distinct_ids"),
-        F.countDistinct(F.xxhash64(*[F.col(c) for c in cols])).alias("distinct_rows"),
+        F.countDistinct(row_hash(cols)).alias("distinct_rows"),
     ).first()
     return {
         "id_column": id_column,

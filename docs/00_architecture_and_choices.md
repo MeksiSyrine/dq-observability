@@ -78,23 +78,52 @@ flowchart LR
 - **Pratique** : le code et les données sont montés en volume, donc pas de copie vers une VM. Le conteneur s'exécute avec l'UID de l'utilisateur pour ne pas créer de fichiers appartenant à `root`.
 - Le dépôt reste dans le système de fichiers WSL (pas sous `/mnt/c`) car les accès disque y sont nettement plus rapides.
 
-### 3.8 Orchestration minimale
+### 3.8 Image et conteneurs : comment l'environnement est réellement utilisé
+
+Il est utile de distinguer les deux notions, car elles n'ont pas le même cycle de vie dans ce projet.
+
+| Notion | Rôle | Cycle de vie |
+|---|---|---|
+| **Image** (`dq-observability:latest`) | Environnement figé : Python 3.13, Java, PySpark, DuckDB, bibliothèques épinglées dans `requirements.txt` | Construite **une seule fois** par `make build` ; reconstruite uniquement si `Dockerfile` ou `requirements.txt` change |
+| **Conteneur** | Exécution jetable d'une commande | Créé puis **supprimé** (`--rm`) à chaque `make convert`, `make profile`, `make test`… |
+
+Le code et les données ne sont pas copiés dans l'image : le dépôt est **monté en volume** (`volumes: - .:/app`),
+donc le conteneur lit les fichiers de l'hôte en direct. Conséquences pratiques :
+
+- modifier un fichier Python ne demande **aucune reconstruction** de l'image ;
+- `data/`, `results/` et `exports/` survivent à la disparition du conteneur, puisqu'ils résident sur l'hôte.
+  Tout ce qu'un conteneur écrirait hors de `/app` serait perdu à sa sortie ;
+- le conteneur s'exécute avec l'UID de l'utilisateur hôte (`scripts/docker-entrypoint.sh`), donc les fichiers
+  produits appartiennent à l'utilisateur et non à `root`.
+
+**Livrable** : il n'y a pas d'image à publier en fin de projet. Le `Dockerfile` versionné *est* le livrable :
+`git clone` puis `make build` reconstruit un environnement identique. Une image poussée sur un registre
+serait moins reproductible qu'une recette lisible et versionnée.
+
+### 3.9 Orchestration minimale
 
 - Un `Makefile` appelle `docker compose run`. Airflow ou Prefect seraient disproportionnés pour un projet individuel de 7 jours ; la boucle de micro-batches est gérée directement par le pipeline.
 
 ## 4. Mesures de la conversion CSV → Parquet
 
-À compléter après exécution de `make convert` (fichier `results/conversion_stats.json`).
+Mesures relevées dans `results/conversion_stats.json`.
 
 | Mesure | Valeur |
 |---|---|
-| Nombre de lignes | _à compléter_ (vérifier ≈ 7,7 M) |
-| Nombre de colonnes | _à compléter_ (46 attendues + 2 de partition) |
-| Taille CSV | _à compléter_ |
-| Taille Parquet | _à compléter_ |
-| Ratio de compression | _à compléter_ |
-| Durée / mémoire max | _à compléter_ |
-| Colonnes du contrat absentes du CSV | _à compléter_ |
+| Nombre de lignes | **7 728 394** |
+| Nombre de colonnes | 46 (+ 2 colonnes de partition) |
+| Taille CSV | 3 058 Mo |
+| Taille Parquet | 796 Mo |
+| Ratio de compression | **3,84×** |
+| Durée | 154 s |
+| Mémoire maximale | 6 136 Mo |
+| Partitions écrites | 87 (= 87 mois, janvier 2016 → mars 2023) |
+| Colonnes du contrat absentes du CSV | aucune |
+| Colonnes du CSV absentes du contrat | aucune |
+
+Le gain de 3,84× s'explique par le stockage colonnaire et l'encodage par dictionnaire : les colonnes
+très répétitives (`state`, `weather_condition`, les 13 colonnes booléennes) ne stockent chaque valeur
+qu'une fois, avec de simples références entières, le tout compressé en Snappy.
 
 ## 5. Journal des décisions
 
