@@ -56,7 +56,7 @@ anomaly:
     merge_metrics:
       - distribution_drift
     # Written to anomalies.csv for context but never opening an alert. The fixed baseline and
-    # the 12-month window both mix seasons: they flagged temperature_f in ~90% of batches.
+    # the 12-month window both mix seasons: they flagged temperature_f (PSI) in 99% of batches.
     # The seasonal reference (same month, prior years) is the one that alerts.
     report_only:
       - distribution_drift/baseline

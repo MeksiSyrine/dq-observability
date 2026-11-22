@@ -281,7 +281,7 @@ def _seasonal(pool) -> Reference:
 
     A monthly batch of temperatures cannot match a whole-year distribution: against the fixed
     baseline or a 12-month window, July drifts every year. Measured before this reference:
-    temperature_f PSI median 1.0 (baseline), critical in ~90% of batches.
+    temperature_f PSI median 1.0 (baseline), flagged in 99% of batches (seasonal: 21%).
     """
     def provider(bid, prior):
         month = bid[5:7]

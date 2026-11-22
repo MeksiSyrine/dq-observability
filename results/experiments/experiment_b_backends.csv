@@ -1,0 +1,5 @@
+machine_id,backend,scope,input,rows,parallelism,session_seconds,warmup_seconds,seconds_median,seconds_min,seconds_max,repeats,peak_rss_mb,throughput_rows_per_s,lines_of_code,counts_match_spark,rules_differing
+736525e4ca,spark,batch,2022-06,129264,4,8.08,18.797,5.973,5.46,9.103,3,1994.2,21641,120,True,
+736525e4ca,duckdb,batch,2022-06,129264,4,0.109,1.499,1.034,1.015,1.139,3,388.3,125014,118,True,
+736525e4ca,spark,full,all,7728394,4,8.771,100.709,77.383,76.74,89.998,3,5541.1,99872,120,True,
+736525e4ca,duckdb,full,all,7728394,4,0.06,38.132,37.405,35.445,40.905,3,7974.1,206614,118,True,

@@ -1,0 +1,4 @@
+machine_id,batch_id,fault_id,fault_type,detector,metric,reference,column,score_clean,severity_clean,score_injected,severity_injected,confidence,detected
+736525e4ca,2022-07,2022-07-F01,drop_fraction,volume,row_count,rolling,,0.096964,none,-1.96231,none,,False
+736525e4ca,2022-08,2022-08-F01,shift_distribution,distribution_drift,psi,seasonal,temperature_f,0.012357,none,1.987325,critical,high,True
+736525e4ca,2022-08,2022-08-F01,shift_distribution,distribution_drift,ks,seasonal,temperature_f,0.040292,none,0.572302,critical,high,True

@@ -106,11 +106,11 @@ Run `make test` before every commit. Never commit with failing tests.
 | Part | State |
 |---|---|
 | Setup, Docker, CSV→Parquet | done, tested |
-| 1. Profiling | code done and tested; to run on the full dataset |
-| 2. Quality rules | next |
-| 3. Anomalies & drift | not started |
-| 4. Micro-batch pipeline | not started |
+| 1. Profiling | done, run on the full dataset |
+| 2. Quality rules | done (49 rules, Spark + DuckDB backends) |
+| 3. Anomalies & drift | done (seasonal reference, 3 alerting policies, fault injector) |
+| 4. Micro-batch pipeline | done |
 | 5. Power BI dashboard | not started |
-| Experiments | not started |
+| Experiments | A, B, C, D done (`make experiments`, ~1 h); results in docs/06 |
 
 Day-by-day plan and cut line: `TODO.md`.

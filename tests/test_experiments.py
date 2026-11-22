@@ -174,3 +174,26 @@ def test_run_isolated_duckdb(parquet, tmp_path):
     assert len(r["run_seconds"]) == 2
     assert r["peak_rss_mb"] > 0
     assert {k: tuple(v) for k, v in r["counts"].items()} == EXPECTED
+    assert r["attempts"] == 1
+
+
+class _Proc:
+    def __init__(self, stdout: str, returncode: int):
+        self.stdout, self.stderr, self.returncode = stdout, "", returncode
+
+
+def test_run_isolated_retries_a_crashed_worker_once(monkeypatch):
+    # a JVM SIGSEGV kills the worker without a result line; the next fresh process succeeds
+    outputs = iter([_Proc("", 1), _Proc('EXPERIMENT_RESULT {"rows": 7}\n', 0)])
+    monkeypatch.setattr("experiments.common.subprocess.run", lambda *a, **k: next(outputs))
+    r = run_isolated({"backend": "duckdb"})
+    assert r == {"rows": 7, "attempts": 2}
+
+
+def test_run_isolated_gives_up_after_the_retry(monkeypatch):
+    calls = []
+    monkeypatch.setattr("experiments.common.subprocess.run",
+                        lambda *a, **k: calls.append(1) or _Proc("", 1))
+    with pytest.raises(RuntimeError):
+        run_isolated({"backend": "duckdb"})
+    assert len(calls) == 2

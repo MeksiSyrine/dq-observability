@@ -69,10 +69,11 @@ La fenêtre glissante échoue sur les variables saisonnières. Comparer la distr
 de juin à une référence de 12 mois revient à comparer l'été à la moyenne annuelle : la « dérive »
 détectée n'est que le cycle des saisons.
 
-| | PSI médian de `temperature_f` | Lots signalés |
-|---|---|---|
-| Référence de base ou glissante | ≈ 1,0 | ≈ 90 % |
-| **Référence saisonnière** (même mois des années antérieures) | **0,048** | **21 %** |
+| `temperature_f` | PSI médian | Lots signalés (PSI) | Lots signalés (KS) |
+|---|---|---|---|
+| Référence fixe du profilage | 1,00 | 99 % | 95 % |
+| Fenêtre glissante (12 lots) | 0,85 | 99 % | 95 % |
+| **Référence saisonnière** (même mois des années antérieures) | **0,048** | **21 %** | **27 %** |
 
 La référence saisonnière compare juin 2022 à juin 2016–2021 : la saison est neutralisée, et seule la
 dérive entre années subsiste. C'est elle qui déclenche les alertes de dérive numérique ; les deux
@@ -136,8 +137,11 @@ Tous les seuils sont dans `config/settings.yml`.
 | `categorical_drift` | distance JS (base 2) | > 0,10 | > 0,20 |
 
 Les bandes du PSI (0,1 et 0,25) sont la convention du domaine, issue du *credit scoring*.
-L'expérience D les confronte à la vérité terrain de l'injection, en balayant le seuil pour tracer
-précision et rappel : c'est ce qui transforme une convention en choix mesuré.
+L'expérience D les confronte à la vérité terrain de l'injection (`06_experiments.md`, section 5) :
+le décalage injecté de +15 °F passe le PSI saisonnier de 0,012 à 1,99, très au-delà du seuil
+critique, alors que la même colonne non modifiée reste sous le seuil d'avertissement. Un balayage
+des seuils pour tracer une courbe précision-rappel n'a **pas** été fait : avec deux fautes visant les
+détecteurs, une telle courbe n'aurait aucune valeur statistique.
 
 ### Lots non évaluables
 
@@ -302,7 +306,7 @@ ouvertes au dernier lot), regroupées en **46 incidents**.
 
 Le volume d'alertes a été réduit tant que la réduction supprimait du bruit, **et pas au-delà**. Après
 la référence saisonnière et les trois règles de politique, ce qui reste provient de dérives réelles :
-`distance_mi` dérive dans 88 % des lots et `pressure_in` dans 75 % par rapport au même mois des
+`distance_mi` dérive dans 88 % des lots et `pressure_in` dans 79 % par rapport au même mois des
 années antérieures, parce que les sources et la couverture géographique du dataset ont changé entre
 2016 et 2023.
 
@@ -322,8 +326,15 @@ low-confidence evidence ») et l'évaluation correspondante porte `confidence = 
    détection : en production, elle serait calculée sur une fenêtre de référence figée.
 3. **La statistique KS est calculée sur les classes de déciles**, pas sur les valeurs exactes : c'est
    une borne inférieure de la statistique réelle.
-4. **Les seuils sont conventionnels** avant l'expérience D. Les bandes du PSI viennent du *credit
-   scoring*, et 3,5 MAD est un usage. L'expérience D les confronte à la vérité terrain.
-5. **Le banc d'essai porte sur des enregistrements sains** (section 8.3).
-6. **Aucune détection de dérive de schéma sur données réelles** : les 87 lots proviennent du même
+4. **Les seuils sont conventionnels.** Les bandes du PSI viennent du *credit scoring*, et 3,5 MAD
+   est un usage. L'expérience D les confronte à deux fautes injectées, pas à une courbe complète.
+5. **Le détecteur de volume ne voit pas une perte de 40 %** en 2022-07 (expérience D : z = −1,96).
+   Sur les 12 mois précédents, le volume mensuel varie de 113 333 à 196 687 enregistrements
+   (MAD = 13,4 % de la médiane) ; à ce point de la série, il faut **une perte d'environ 70 %** pour
+   atteindre le seuil d'avertissement. Le z-score robuste mesure l'écart par rapport à la
+   variabilité *habituelle* : sur une série aussi irrégulière, une panne partielle reste dans le
+   bruit. Une référence saisonnière pour le volume, ou un contrôle de complétude par source
+   (`Source`), serait la piste à explorer.
+6. **Le banc d'essai porte sur des enregistrements sains** (section 8.3).
+7. **Aucune détection de dérive de schéma sur données réelles** : les 87 lots proviennent du même
    fichier Parquet et partagent donc le même schéma. Le contrôle n'est démontrable que par injection.

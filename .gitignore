@@ -31,3 +31,16 @@ derby.log
 # JVM crash dumps (see docs/06, protocol)
 hs_err_pid*.log
 core.*
+*Zone.Identifier*
+
+# Keep the small result files as evidence; the large ones stay ignored
+!results/experiments/
+results/experiments/*
+!results/experiments/*.csv
+!results/profiling/
+results/profiling/*
+!results/profiling/*.csv
+!results/profiling/*.json
+!results/profiling/baseline/
+results/profiling/baseline/*
+!results/profiling/baseline/*.json

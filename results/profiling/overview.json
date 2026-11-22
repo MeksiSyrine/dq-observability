@@ -1,0 +1,23 @@
+{
+  "created_at_utc": "2026-11-22T06:01:10+00:00",
+  "rows": 7728394,
+  "columns_total": 48,
+  "columns_source": 46,
+  "numeric_columns": 13,
+  "categorical_columns": 23,
+  "period_min": "2016-01",
+  "period_max": "2023-03",
+  "months_covered": 87,
+  "records_without_period": 0,
+  "duplicates": {
+    "id_column": "id",
+    "distinct_ids": 7728394,
+    "duplicate_ids": 0,
+    "distinct_rows": 7728394,
+    "duplicate_rows": 0
+  },
+  "columns_fully_missing": [],
+  "columns_missing_over_50pct": [],
+  "profiling_seconds": 258.709,
+  "profiling_peak_rss_mb": 4899.2
+}

@@ -87,7 +87,10 @@ where it stopped rather than restarting.
 | Quality rules | **49** across 5 dimensions, 2 Spark jobs per batch |
 | Global score, full dataset | **0.9858** — completeness 0.9527, validity 1.0000, uniqueness 1.0000 |
 | Micro-batch pipeline | 87 batches in 580.4 s |
-| Detector evaluations | 16,704 over 87 batches |
+| Detector evaluations | 20,967 over 87 batches → **156 alerts** in 46 incidents |
+| Rules on injected faults (row-level join) | precision = recall = 1.0 on all 9 targeted rules, 0 false positives elsewhere |
+| Spark vs DuckDB, full dataset | 77.4 s vs **37.4 s**; same 49 rule counts, exactly |
+| Spark scaling | 1.71× at 4 cores, none beyond (4 physical cores) |
 
 ### What the platform found
 
@@ -101,6 +104,8 @@ where it stopped rather than restarting.
   0.9871, 0.9934, then 0.9981 from late 2022.
 - **Completeness is wildly unstable over time**: `precipitation_in` is 90.0% missing in June 2017
   and 3.5% in June 2022.
+- **A blind spot, measured**: an injected 40% volume loss in July 2022 goes undetected (z = −1.96).
+  Monthly volume varies so much in 2021–2022 that the rolling z-score needs a ~70% loss to fire.
 
 The full analysis is in the documentation below.
 

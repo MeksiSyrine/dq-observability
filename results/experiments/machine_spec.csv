@@ -1,0 +1,14 @@
+machine_id,key,value
+736525e4ca,cpu_model,11th Gen Intel(R) Core(TM) i7-1165G7 @ 2.80GHz
+736525e4ca,logical_cores,8
+736525e4ca,physical_cores,4
+736525e4ca,ram_total_gib,15.5
+736525e4ca,container_memory_limit,max
+736525e4ca,os,Linux-6.18.40.1-microsoft-standard-WSL2-x86_64-with-glibc2.36
+736525e4ca,python,3.13.18
+736525e4ca,java,"openjdk version ""17.0.21"" 2026-10-20"
+736525e4ca,pyspark,4.3.0
+736525e4ca,duckdb,2.0.0
+736525e4ca,spark_driver_memory,6g
+736525e4ca,spark_shuffle_partitions,16
+736525e4ca,spark_default_cores,4
