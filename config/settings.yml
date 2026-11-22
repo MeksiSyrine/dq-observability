@@ -7,6 +7,7 @@ dataset:
 paths:
   raw_dir: data/raw
   parquet_dir: data/bronze/accidents
+  injected_dir: data/injected # corrupted copies of bronze batches (part 3 ground truth)
   exports_dir: exports
   results_dir: results
 
@@ -15,3 +16,33 @@ spark:
   local_cores: 4
   driver_memory: 6g
   shuffle_partitions: 16
+
+# Part 3 — anomaly and drift detection (src/anomaly/detect.py). Every threshold lives here.
+anomaly:
+  # Batches below this size are skipped, not scored: 2016-01 has 7 records, 2016-02 has 985.
+  min_batch_rows: 1000
+  # Rolling reference: the previous N scored batches. The first N have no reference and are
+  # recorded as insufficient_history, never as normal.
+  rolling_window: 12
+  # Robust z-score: 0.6745 * (x - median) / MAD (Iglewicz & Hoaglin).
+  mad_constant: 0.6745
+  # A MAD of 0 (e.g. a column always complete) would make any change infinite. The floor is
+  # the smallest spread considered meaningful, in the metric's own unit.
+  mad_floor:
+    row_count: 1.0
+    global_score: 0.0005
+    missing_rate: 0.002
+  # Severity levels: a value at or above a level gets it. Missing level = never assigned.
+  zscore: {info: 3.0, warning: 3.5, critical: 5.0}
+  # |batch missing rate - profiling baseline missing rate|, in rate units (0.10 = 10 points).
+  completeness_baseline: {info: 0.05, warning: 0.10, critical: 0.25}
+  # Standard PSI bands: < 0.1 no shift, 0.1-0.25 moderate, > 0.25 significant.
+  psi: {warning: 0.10, critical: 0.25}
+  psi_epsilon: 0.0001  # replaces empty bins so ln(p/q) stays finite
+  # Two-sample KS statistic D on the decile bins (an approximation of the exact D, see code).
+  ks: {warning: 0.10, critical: 0.20}
+  # Jensen-Shannon distance (base 2, in [0, 1]) between category frequencies.
+  js_distance: {warning: 0.10, critical: 0.20}
+  alerts:
+    # Lowest severity that opens an alert. Lower ones stay in anomalies.csv only.
+    min_severity: info

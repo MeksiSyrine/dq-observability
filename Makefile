@@ -4,7 +4,7 @@ export HOST_GID := $(shell id -g)
 RUN := docker compose run --rm --service-ports dq
 
 .DEFAULT_GOAL := help
-.PHONY: help build shell download convert shape profile rules rules-month test clean
+.PHONY: help build shell download convert shape profile rules rules-month pipeline inject detect test clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -33,6 +33,15 @@ rules: ## Evaluate the quality rules (part 2) on the whole dataset into results/
 rules-month: ## Evaluate the quality rules on one month: make rules-month YEAR=2022 MONTH=6
 	@test -n "$(YEAR)" -a -n "$(MONTH)" || { echo "Usage: make rules-month YEAR=2022 MONTH=6"; exit 1; }
 	$(RUN) python -m rules.run --year $(YEAR) --month $(MONTH)
+
+pipeline: ## Micro-batch pipeline (part 4) into exports/, resuming; extra flags via ARGS="--from 2017-01 --to 2017-12"
+	$(RUN) python -m pipeline.run_batches $(ARGS)
+
+inject: ## Fault/drift injection (part 3) from config/injection.yml into data/injected/ + results/injection/
+	$(RUN) python -m injection.inject $(ARGS)
+
+detect: ## Anomaly and drift detection (part 3): rewrites exports/anomalies.csv and alerts.csv
+	$(RUN) python -m anomaly.detect $(ARGS)
 
 test: ## Run the unit tests
 	$(RUN) pytest -q

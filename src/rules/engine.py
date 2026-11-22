@@ -36,7 +36,7 @@ from pyspark.sql import functions as F
 from pyspark.sql.types import DoubleType, LongType, StringType, StructField, StructType
 
 from common.schema import load_contract
-from profiling.profile import PARTITION_COLUMNS
+from profiling.profile import PARTITION_COLUMNS, row_hash
 
 log = logging.getLogger("rules")
 
@@ -339,8 +339,9 @@ def _evaluate_uniqueness(df: DataFrame, rules: list[Rule]) -> dict[str, tuple[in
                 F.countDistinct(F.when(present, F.col(c))).alias(f"{i}|d"),
             ]
         else:
-            row_hash = F.xxhash64(*[F.col(c) for c in _row_hash_columns(df, rule)])
-            exprs += [F.count(F.lit(1)).alias(f"{i}|e"), F.countDistinct(row_hash).alias(f"{i}|d")]
+            # Null-safe hash shared with profiling, so both parts count the same duplicates.
+            hashed = row_hash(_row_hash_columns(df, rule))
+            exprs += [F.count(F.lit(1)).alias(f"{i}|e"), F.countDistinct(hashed).alias(f"{i}|d")]
     row = df.agg(*exprs).first().asDict()
     return {
         rule.id: (row[f"{i}|e"], row[f"{i}|e"] - row[f"{i}|d"]) for i, rule in enumerate(rules)
@@ -412,6 +413,25 @@ def evaluate_batch(df: DataFrame, catalogue: Catalogue, batch_id: str) -> BatchE
 def evaluate(df: DataFrame, catalogue: Catalogue, batch_id: str) -> DataFrame:
     """Per-rule results of one batch: a small Spark DataFrame with RESULT_SCHEMA columns."""
     return evaluate_batch(df, catalogue, batch_id).results
+
+
+def failing_row_ids(df: DataFrame, catalogue: Catalogue, id_column: str = "id") -> set[str]:
+    """Ids of the rows failing at least one row-level rule (one Spark job).
+
+    Uniqueness rules are not row-level and are ignored. Used by the injector to duplicate only
+    clean rows: a copy of a defective row would add failures to rules no fault targeted.
+    """
+    failed = [
+        F.coalesce(cond, F.lit(False))
+        for rule in catalogue.rules if rule.type not in UNIQUENESS_TYPES
+        for _, cond in _row_level_conditions(rule)
+    ]
+    if not failed:
+        return set()
+    any_failed = failed[0]
+    for cond in failed[1:]:
+        any_failed = any_failed | cond
+    return {r[0] for r in df.filter(any_failed).select(id_column).collect()}
 
 
 # --------------------------------------------------------------------------- scoring

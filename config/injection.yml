@@ -1,0 +1,44 @@
+# Fault and drift injection (part 3 ground truth, experiment D).
+#
+# Each fault corrupts a share of ONE bronze batch. The injector writes a corrupted copy under
+# data/injected/<batch>/ (never into data/bronze/) and logs, per fault, the exact `id` of every
+# row it changed in results/injection/<batch>.csv.
+#
+# Common keys:
+#   type     null_out | duplicate_rows | swap_coordinates | break_order | out_of_range
+#            | corrupt_format | drop_fraction | shift_distribution
+#   batch    YYYY-MM
+#   rate     share of the batch's rows to corrupt, in (0, 1]
+#   target_rule_ids  optional; by default derived from config/rules.yml (see each type)
+#
+# Within a batch, faults touch DISJOINT rows: a row carries at most one fault, so every rule
+# failure can be attributed to exactly one injected fault. Rows are only chosen among those
+# where the fault creates a NEW defect (e.g. out_of_range only picks values currently in range).
+#
+# The RNG is seeded with (seed, batch): the same file always produces the same corruption, and
+# a batch's corruption does not depend on which other batches are in the file.
+seed: 42
+
+faults:
+  # --- 2022-06: one fault per rule dimension, small rates (detection sensitivity) ----------
+  - {type: null_out,         batch: 2022-06, rate: 0.02, column: city}               # COMP_CITY
+  - {type: duplicate_rows,   batch: 2022-06, rate: 0.01}                             # UNIQ_ID, UNIQ_ROW
+  - {type: swap_coordinates, batch: 2022-06, rate: 0.01}                             # VAL_LAT, VAL_LNG
+  - type: break_order                                                                # consistency
+    batch: 2022-06
+    rate: 0.01
+    offset_minutes: 60
+    # CONS_DURATION also reads both columns but cannot fail on a negative duration
+    target_rule_ids: [CONS_END_AFTER_START]
+  - {type: out_of_range,     batch: 2022-06, rate: 0.01, column: humidity_pct, side: high, offset: 20}
+  - {type: corrupt_format,   batch: 2022-06, rate: 0.01, column: zipcode, value: "ABCDE"}
+  - {type: corrupt_format,   batch: 2022-06, rate: 0.01, column: temperature_f, value: "N/A"}
+
+  # --- 2022-07: volume anomaly -------------------------------------------------------------
+  - {type: drop_fraction,    batch: 2022-07, rate: 0.40}
+
+  # --- 2022-08: distribution drift -----------------------------------------------------------
+  # For this type only, `rate` is a share of the column's READABLE values (a drift moves the
+  # distribution, not the missing values). +15 °F stays within VAL_TEMPERATURE except for the
+  # rare readings above 120 °F, so rules should barely move: only the drift detector should fire.
+  - {type: shift_distribution, batch: 2022-08, rate: 1.0, column: temperature_f, offset: 15}
