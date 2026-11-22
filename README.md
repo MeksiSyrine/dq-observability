@@ -7,9 +7,6 @@ It profiles the data, checks it against quality rules (completeness, uniqueness,
 conformity), detects anomalies and data drift across simulated micro-batches, raises alerts and feeds a
 Power BI monitoring dashboard.
 
-> Course project (ICE5, 2026–2027), individual work. The project documentation in `docs/` is written in French;
-> code, comments, commits and this README are in English.
-
 ## Architecture (target)
 
 ```mermaid
@@ -34,7 +31,7 @@ The reasons for each choice are in [`docs/00_architecture_and_choices.md`](docs/
 - `git` and `make` inside WSL
 - About 15 GB of free disk space (raw CSV ~3 GB + Parquet + intermediate files)
 - A Kaggle account (API token) to download the dataset, or the CSV downloaded manually
-- **Power BI Desktop** on Windows for the dashboard (day 6)
+- **Power BI Desktop** on Windows for the dashboard
 
 ### Give WSL enough memory
 
@@ -49,7 +46,6 @@ swap=4GB
 
 Then run `wsl --shutdown` in PowerShell and reopen WSL. Keep `SPARK_DRIVER_MEMORY` (default `6g`) below the memory given to WSL.
 
-> Work inside the WSL filesystem (e.g. `~/dq-observability`), **not** under `/mnt/c`: file I/O there is much slower.
 
 ## Quick start
 
