@@ -1,0 +1,130 @@
+# Data quality rule catalogue (part 2).
+#
+# Rules are declared here, not in code: adding a control means adding an entry, and the
+# catalogue doubles as the documentation of what the platform checks.
+#
+# EVALUATION SCOPE — important design decision, justified in docs/02:
+#   Only `completeness` rules look at absence. Every other dimension evaluates ONLY the rows
+#   where the value is present (not null, not blank), and `validity`/`consistency` rules also
+#   skip rows whose value is unreadable. Otherwise a single missing value would be counted as a
+#   failure by four dimensions at once and the global score would punish it four times.
+#
+# Each rule produces per micro-batch:
+#   rule_id, dimension, severity, evaluated_count, failed_count, conformity_rate, batch_id
+#
+# severity -> weight used inside a dimension: critical = 3, major = 2, minor = 1.
+# A null `id` must not weigh the same as a null `wind_chill_f`.
+
+dimensions:
+  completeness: {weight: 0.30, label: Complétude}
+  validity:     {weight: 0.25, label: Validité}
+  uniqueness:   {weight: 0.15, label: Unicité}
+  consistency:  {weight: 0.15, label: Cohérence}
+  conformity:   {weight: 0.15, label: Conformité}
+
+severity_weights: {critical: 3, major: 2, minor: 1}
+
+# Rule types understood by the engine:
+#   not_null     value is present (not null, not blank)
+#   unique       no duplicate value of `column`
+#   unique_row   no duplicate across `columns` (compared through a 64-bit hash)
+#   in_set       present value belongs to `values`
+#   range        present, readable value lies within [min, max]
+#   regex        present value matches `pattern` (full match)
+#   castable     present value casts to `type` without becoming null
+#   expression   arbitrary Spark SQL boolean; rows where it is false fail.
+#                `scope` (optional) restricts which rows are evaluated.
+rules:
+
+  # ---------- Completeness -------------------------------------------------
+  - {id: COMP_ID,          dimension: completeness, severity: critical, type: not_null, column: id}
+  - {id: COMP_START_TIME,  dimension: completeness, severity: critical, type: not_null, column: start_time}
+  - {id: COMP_START_LAT,   dimension: completeness, severity: critical, type: not_null, column: start_lat}
+  - {id: COMP_START_LNG,   dimension: completeness, severity: critical, type: not_null, column: start_lng}
+  - {id: COMP_SEVERITY,    dimension: completeness, severity: major,    type: not_null, column: severity}
+  - {id: COMP_SOURCE,      dimension: completeness, severity: major,    type: not_null, column: source}
+  - {id: COMP_STATE,       dimension: completeness, severity: major,    type: not_null, column: state}
+  - {id: COMP_CITY,        dimension: completeness, severity: major,    type: not_null, column: city}
+  - {id: COMP_END_TIME,    dimension: completeness, severity: major,    type: not_null, column: end_time}
+  - {id: COMP_ZIPCODE,     dimension: completeness, severity: minor,    type: not_null, column: zipcode}
+  - {id: COMP_TIMEZONE,    dimension: completeness, severity: minor,    type: not_null, column: timezone}
+  - {id: COMP_WEATHER,     dimension: completeness, severity: minor,    type: not_null, column: weather_condition}
+  - {id: COMP_TEMPERATURE, dimension: completeness, severity: minor,    type: not_null, column: temperature_f}
+  - {id: COMP_VISIBILITY,  dimension: completeness, severity: minor,    type: not_null, column: visibility_mi}
+  - {id: COMP_HUMIDITY,    dimension: completeness, severity: minor,    type: not_null, column: humidity_pct}
+
+  # ---------- Uniqueness ---------------------------------------------------
+  - {id: UNIQ_ID,  dimension: uniqueness, severity: critical, type: unique, column: id}
+  - id: UNIQ_ROW
+    dimension: uniqueness
+    severity: major
+    type: unique_row
+    description: No two records identical on every source column.
+
+  # ---------- Validity -----------------------------------------------------
+  # Physical or administrative bounds. Confirm against results/profiling/numeric_stats.csv
+  # before freezing: a bound that the real data crosses constantly is a wrong bound, not a defect.
+  - {id: VAL_SEVERITY,   dimension: validity, severity: major,    type: in_set, column: severity, values: ["1", "2", "3", "4"]}
+  - {id: VAL_COUNTRY,    dimension: validity, severity: minor,    type: in_set, column: country,  values: ["US"]}
+  - {id: VAL_SUNRISE,    dimension: validity, severity: minor,    type: in_set, column: sunrise_sunset, values: [Day, Night]}
+  - {id: VAL_LAT,        dimension: validity, severity: critical, type: range,  column: start_lat, min: 24.0,   max: 50.0}
+  - {id: VAL_LNG,        dimension: validity, severity: critical, type: range,  column: start_lng, min: -125.0, max: -66.0}
+  - {id: VAL_HUMIDITY,   dimension: validity, severity: major,    type: range,  column: humidity_pct,   min: 0.0,   max: 100.0}
+  - {id: VAL_TEMPERATURE,dimension: validity, severity: major,    type: range,  column: temperature_f,  min: -60.0, max: 135.0}
+  - {id: VAL_PRESSURE,   dimension: validity, severity: minor,    type: range,  column: pressure_in,    min: 20.0,  max: 35.0}
+  - {id: VAL_VISIBILITY, dimension: validity, severity: minor,    type: range,  column: visibility_mi,  min: 0.0,   max: 100.0}
+  - {id: VAL_WIND_SPEED, dimension: validity, severity: minor,    type: range,  column: wind_speed_mph, min: 0.0,   max: 250.0}
+  - {id: VAL_PRECIP,     dimension: validity, severity: minor,    type: range,  column: precipitation_in, min: 0.0, max: 30.0}
+  - {id: VAL_DISTANCE,   dimension: validity, severity: minor,    type: range,  column: distance_mi,    min: 0.0,   max: 500.0}
+
+  # ---------- Consistency (cross-field) ------------------------------------
+  - id: CONS_END_AFTER_START
+    dimension: consistency
+    severity: critical
+    type: expression
+    expression: "CAST(end_time AS timestamp) >= CAST(start_time AS timestamp)"
+    scope: "end_time IS NOT NULL AND start_time IS NOT NULL"
+    description: An accident cannot end before it starts.
+  - id: CONS_WEATHER_TIMESTAMP
+    dimension: consistency
+    severity: minor
+    type: expression
+    expression: "ABS(UNIX_TIMESTAMP(CAST(weather_timestamp AS timestamp)) - UNIX_TIMESTAMP(CAST(start_time AS timestamp))) <= 86400"
+    scope: "weather_timestamp IS NOT NULL AND start_time IS NOT NULL"
+    description: The weather reading must belong to the day of the accident.
+  - id: CONS_WIND_CHILL
+    dimension: consistency
+    severity: minor
+    type: expression
+    expression: "CAST(wind_chill_f AS double) <= CAST(temperature_f AS double) + 0.5"
+    scope: "wind_chill_f IS NOT NULL AND temperature_f IS NOT NULL"
+    description: Wind chill is never warmer than the air temperature.
+  - id: CONS_END_COORDINATES
+    dimension: consistency
+    severity: minor
+    type: expression
+    expression: "(end_lat IS NULL) = (end_lng IS NULL)"
+    description: End latitude and end longitude are present together or not at all.
+  - id: CONS_DURATION
+    dimension: consistency
+    severity: minor
+    type: expression
+    expression: "UNIX_TIMESTAMP(CAST(end_time AS timestamp)) - UNIX_TIMESTAMP(CAST(start_time AS timestamp)) <= 2592000"
+    scope: "end_time IS NOT NULL AND start_time IS NOT NULL"
+    description: An accident lasting more than 30 days is implausible.
+
+  # ---------- Conformity (formats and types) -------------------------------
+  - {id: CONF_START_TIME,  dimension: conformity, severity: critical, type: castable, column: start_time, cast_to: timestamp}
+  - {id: CONF_END_TIME,    dimension: conformity, severity: major,    type: castable, column: end_time,   cast_to: timestamp}
+  - {id: CONF_WEATHER_TS,  dimension: conformity, severity: minor,    type: castable, column: weather_timestamp, cast_to: timestamp}
+  - {id: CONF_SEVERITY,    dimension: conformity, severity: major,    type: castable, column: severity,   cast_to: int}
+  - {id: CONF_LAT,         dimension: conformity, severity: critical, type: castable, column: start_lat,  cast_to: double}
+  - {id: CONF_LNG,         dimension: conformity, severity: critical, type: castable, column: start_lng,  cast_to: double}
+  - {id: CONF_TEMPERATURE, dimension: conformity, severity: minor,    type: castable, column: temperature_f, cast_to: double}
+  - {id: CONF_DISTANCE,    dimension: conformity, severity: minor,    type: castable, column: distance_mi,   cast_to: double}
+  - {id: CONF_STATE_CODE,  dimension: conformity, severity: major,    type: regex,    column: state,   pattern: "[A-Z]{2}"}
+  - {id: CONF_ZIPCODE,     dimension: conformity, severity: minor,    type: regex,    column: zipcode, pattern: "[0-9]{5}(-[0-9]{4})?"}
+  - {id: CONF_BOOLEANS,    dimension: conformity, severity: minor,    type: in_set,
+     columns: [amenity, bump, crossing, give_way, junction, no_exit, railway, roundabout,
+               station, stop, traffic_calming, traffic_signal, turning_loop],
+     values: ["True", "False"]}

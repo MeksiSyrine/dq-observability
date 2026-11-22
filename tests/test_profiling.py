@@ -156,3 +156,21 @@ def test_run_profiling_writes_every_file(df, tmp_path):
     assert overview["columns_fully_missing"] == ["country"]
     assert overview["period_min"] == "2021-01"
     assert overview["months_covered"] == 12
+
+
+def test_row_hash_is_null_safe(spark):
+    """Two rows that differ only in which column is null are not duplicates.
+
+    Spark's xxhash64 skips nulls, so hashing the raw columns would collapse them.
+    """
+    from pyspark.sql.types import StringType, StructField, StructType
+
+    from profiling.profile import profile_duplicates
+
+    schema = StructType([StructField(c, StringType(), True) for c in ("id", "a", "b")])
+    rows = [("A-1", None, "x"), ("A-2", "x", None), ("A-3", None, None), ("A-4", "x", "x")]
+    frame = spark.createDataFrame(rows, schema)
+
+    dupes = profile_duplicates(frame, len(rows))
+    assert dupes["distinct_rows"] == 4
+    assert dupes["duplicate_rows"] == 0
