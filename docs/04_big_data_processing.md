@@ -1,40 +1,135 @@
 # 04 — Partie 4 : Traitement Big Data
 
-_Statut : à faire (jour 4). Les choix d'architecture sont dans `00_architecture_and_choices.md`._
+Les choix d'architecture généraux (Spark, Parquet, Docker) sont justifiés dans
+`00_architecture_and_choices.md`. Ce document traite du **traitement par micro-lots** lui-même.
 
-## 1. Approche de traitement
+## 1. Approche retenue
 
-_Spark local en micro-batches, lecture d'une partition par lot._
+Le sujet demande de « simuler l'arrivée progressive des données en plusieurs lots (micro-batches) » et
+de « mettre en place le calcul périodique des indicateurs de qualité ». La plateforme traite donc le
+dataset comme un flux de lots mensuels, traités dans l'ordre chronologique, chacun comme s'il venait
+d'arriver.
 
-## 2. Simulation des micro-batches
+```
+pour chaque lot (ordre chronologique) :
+    lire la partition du mois          (1 lecture ciblée)
+    évaluer les 49 règles              (2 jobs Spark)
+    mesurer la complétude des 46 colonnes  (1 job Spark)
+    calculer les scores
+    ajouter les lignes aux tables de sortie
+```
+
+## 2. Découpage en micro-lots
 
 | Paramètre | Valeur | Justification |
 |---|---|---|
-| Colonne de découpage | `start_time` | |
-| Taille d'un lot | 1 mois | |
-| Nombre de lots | | |
-| Ordre de traitement | chronologique | |
+| Colonne de découpage | `start_time` | Le dataset n'a **aucune date d'ingestion**. Le temps d'événement est la seule chronologie disponible. |
+| Taille d'un lot | 1 mois | Correspond exactement à une partition Parquet : la lecture d'un lot ne touche qu'un répertoire. |
+| Nombre de lots | **87** | Janvier 2016 → mars 2023, sans trou. |
+| Ordre | chronologique croissant | Un détecteur de dérive doit voir l'historique dans l'ordre où il se serait présenté. |
+| Taille observée | 7 à 196 687 lignes | Très inégale : la volumétrie a été multipliée par trois sur la période. |
 
-## 3. Boucle de traitement
+Le découpage mensuel n'est pas qu'une commodité : il aligne **la granularité du traitement sur la
+granularité du stockage**. Un lot hebdomadaire aurait obligé à lire une partition entière pour n'en
+garder qu'un quart, et un lot annuel n'aurait laissé que 8 points à une détection de dérive.
 
-_Pour chaque lot : lecture → règles → métriques → anomalies → écriture des tables._
+Les enregistrements sans `start_time` exploitable seraient traités en dernier, dans un lot `undated`
+plutôt que supprimés (règle inscrite dans `CLAUDE.md`). Le dataset n'en contient aucun.
 
-## 4. Tables produites
+## 3. Tables produites
 
-| Table | Contenu | Clé |
+Cinq fichiers CSV dans `exports/`, lus directement par Power BI.
+
+| Table | Lignes | Contenu |
 |---|---|---|
-| `batch_metrics` | | |
-| `rule_results` | | |
-| `attribute_completeness` | | |
-| `anomalies` | | |
-| `alerts` | | |
+| `batch_metrics` | 87 | une ligne par lot : volume, score global, score et enregistrements concernés par dimension, durée, mémoire |
+| `rule_results` | 4 263 | 87 × 49 : résultat détaillé de chaque règle sur chaque lot |
+| `attribute_completeness` | 4 002 | 87 × 46 : taux de complétude par attribut et par lot (exigé par le tableau de bord) |
+| `anomalies` | — | une ligne par évaluation de détecteur (partie 3) |
+| `alerts` | — | une ligne par alerte, dédupliquée (partie 3) |
 
-## 5. Mesure des performances
+Les comptes `87 × 49 + 1` et `87 × 46 + 1` ont servi de contrôle d'intégrité : aucun lot n'a été
+sauté ni traité deux fois.
 
-_Temps et mémoire par lot (`common/timing.py`). Les résultats complets sont dans `06_experiments.md`._
+## 4. Reprise d'exécution
 
-## 6. Choix et justifications
+Un lot est considéré traité lorsque sa ligne figure dans `batch_metrics`, écrite **en dernier**. Une
+exécution interrompue reprend donc là où elle s'est arrêtée, sans doublon, et `--overwrite` permet de
+recalculer une plage. Sur une boucle de 87 lots et dix minutes, repartir de zéro à chaque incident
+serait inacceptable.
 
-| Choix | Justification | Alternatives écartées |
+## 5. Performances mesurées
+
+**87 lots, 7 728 394 enregistrements, 580,4 s** (4 cœurs, 6 Go de mémoire Spark, conteneur Docker).
+
+### 5.1 Le coût fixe par lot domine
+
+Régression linéaire sur les 86 lots suivant le premier (`durée = a + b × lignes`) :
+
+```
+a = 3,46 s par lot          (coût fixe : planification Spark, lecture des métadonnées, 3 jobs)
+b = 33,4 s par million de lignes   (coût marginal : le traitement réel)
+```
+
+Au lot médian (78 135 lignes), **57 % du temps est du coût fixe**. Le débit observé le confirme :
+
+| Taille du lot | Nombre de lots | Débit médian |
 |---|---|---|
-| | | |
+| < 20 000 lignes | 5 | **791 lignes/s** |
+| 20 000 – 60 000 | 17 | 8 698 lignes/s |
+| 60 000 – 100 000 | 38 | 14 903 lignes/s |
+| > 100 000 | 27 | **17 540 lignes/s** |
+
+Un facteur 22 entre les petits et les gros lots, à code identique. C'est la leçon centrale de cette
+partie : **en micro-lots, la taille du lot compte autant que le volume total**. Spark est conçu pour
+amortir un coût de planification sur beaucoup de données ; un lot de 7 lignes paie le même prix
+d'entrée qu'un lot de 196 687.
+
+### 5.2 Alternative étudiée : une passe unique groupée par mois
+
+Une seule passe sur le dataset, avec `GROUP BY (start_year, start_month)`, produirait les mêmes
+métriques par mois. L'exécution globale des règles sur les 7,7 millions de lignes prend **82,5 s**,
+contre **580,4 s** pour la boucle de 87 lots.
+
+L'écart s'explique presque entièrement par le coût fixe : 87 × 3,46 s ≈ **301 s** de planification pure.
+(La comparaison n'est pas parfaitement équivalente : la boucle effectue trois jobs Spark par lot,
+l'exécution globale deux, puisqu'elle ne calcule pas la complétude par attribut.)
+
+**La passe unique a néanmoins été écartée**, pour trois raisons :
+
+1. Le sujet demande explicitement de **simuler l'arrivée progressive** des données. Une agrégation
+   globale ne simule aucune arrivée : elle suppose que tout est déjà là.
+2. Les **durées par lot** sont la matière première de l'expérience A (performances selon le volume).
+   Une passe unique ne produit qu'un seul chiffre.
+3. La **détection d'anomalies est séquentielle** : une fenêtre glissante compare un lot aux lots
+   précédents. Cela n'a de sens que si les lots sont traités dans l'ordre.
+
+Le surcoût de 7× est donc le prix du réalisme, et il est documenté comme tel plutôt que subi.
+
+### 5.3 Deux limites de mesure
+
+Elles conditionnent le protocole des expérimentations (`06_experiments.md`).
+
+**a) Chauffe de la JVM.** Le premier lot met **11,4 s** pour 7 lignes, contre une médiane de 5,6 s pour
+les neuf suivants, bien plus volumineux. Soit un facteur 2 dû au démarrage de la JVM et à la
+compilation du code généré. Toute mesure de temps doit donc **écarter une exécution de chauffe**.
+
+**b) `peak_rss_mb` est un maximum cumulé.** La JVM ne restitue pas la mémoire au système : la colonne
+croît presque continûment sur une exécution (1 213 Mo au premier lot, 3 990 Mo au dernier). Elle
+mesure le **point haut atteint depuis le début**, pas le coût propre d'un lot. Pour comparer des
+configurations, chacune doit donc s'exécuter dans un **processus séparé**.
+
+Ce second effet explique aussi la dérive des durées : la médiane passe de 5,4 s sur les lots 2 à 44 à
+6,5 s sur les lots 45 à 87. Les lots y sont plus gros (médiane 68 257 contre 129 264 lignes), mais la
+pression mémoire croissante y contribue également.
+
+## 6. Choix et justifications — résumé
+
+| Choix | Justification | Alternative écartée |
+|---|---|---|
+| Lot = 1 mois d'événements | Aligné sur la partition Parquet ; 87 points pour la détection de dérive | Lot hebdomadaire (lecture inefficace), annuel (8 points) |
+| Ordre chronologique | Indispensable à la fenêtre glissante | Ordre arbitraire ou parallèle |
+| Boucle par lot | Simule l'arrivée progressive ; fournit les durées par lot | Passe unique groupée : 7× plus rapide, mais ne simule rien |
+| Reprise par `batch_metrics` | Une exécution de 10 min ne doit pas repartir de zéro | Recalcul systématique |
+| Sortie en CSV | Lue directement par Power BI, sans connecteur | Base PostgreSQL (dépendance supplémentaire) |
+| 3 jobs Spark par lot | Règles (2) + complétude des 46 colonnes (1), chacun en agrégation large | Une boucle par colonne : 46 parcours au lieu d'un |

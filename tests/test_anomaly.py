@@ -336,3 +336,163 @@ def test_compute_profiles_counts_per_batch(spark, tmp_path):
     # bins (-inf,10], (10,20], (20,inf); unreadable and null values are not counted
     assert numeric["temperature_f"] == {"2021-01": [1, 1, 0], "2021-02": [1, 0, 1]}
     assert cats["state"] == {"2021-01": {"CA": 4}, "2021-02": {"CA": 2}}
+
+
+# --------------------------------------------------------------------------- seasonal reference
+
+SEASONAL_SETTINGS = Settings.from_dict({
+    **_raw_settings(),
+    "psi": {"warning": 0.10, "critical": 0.25}, "ks": {"warning": 0.10, "critical": 0.20},
+    "alerts": {"min_severity": "info",
+               "report_only": ["distribution_drift/baseline", "distribution_drift/rolling"]},
+})
+
+YEARS = 4
+MONTHLY_IDS = [f"{2019 + y}-{m:02d}" for y in range(YEARS) for m in range(1, 13)]
+WINTER = [400, 300, 200, 100, 0, 0, 0, 0, 0, 0]  # mass in the low bins
+SUMMER = [0, 0, 0, 0, 0, 0, 100, 200, 300, 400]  # mass in the high bins
+
+
+def _seasonal_counts(drift_at: str | None = None):
+    counts = {}
+    for bid in MONTHLY_IDS:
+        month = int(bid[5:7])
+        counts[bid] = list(SUMMER if 4 <= month <= 9 else WINTER)
+    if drift_at:
+        counts[drift_at] = list(WINTER)  # a winter-like July: genuine drift
+    return counts
+
+
+def _seasonal_rows(drift_at=None):
+    batches = [Batch(bid, 10_000, 0.99) for bid in MONTHLY_IDS]
+    rows = detect_distribution(batches, {"temperature_f": _seasonal_counts(drift_at)}, SEASONAL_SETTINGS)
+    return rows, {(r["batch_id"], r["metric"], r["reference"]): r for r in rows}
+
+
+def test_seasonal_reference_statuses():
+    _, by = _seasonal_rows()
+    first_year, second_year, third_year = "2019-07", "2020-07", "2021-07"
+    assert by[(first_year, "psi", "seasonal")]["status"] == INSUFFICIENT
+    assert by[(second_year, "psi", "seasonal")]["status"] == SCORED
+    assert by[(second_year, "psi", "seasonal")]["confidence"] == "low"
+    assert by[(third_year, "psi", "seasonal")]["confidence"] == "high"
+    assert "2019,2020" in by[(third_year, "psi", "seasonal")]["details"]
+
+
+def test_pure_seasonality_raises_no_alert():
+    rows, by = _seasonal_rows()
+    # the references that mix seasons see "drift" every month...
+    assert by[("2021-07", "psi", "baseline")]["severity"] == "critical"
+    assert by[("2021-07", "psi", "rolling")]["severity"] == "critical"
+    # ...the seasonal reference does not
+    seasonal = [r for r in rows if r["reference"] == "seasonal" and r["status"] == SCORED]
+    assert seasonal and all(r["severity"] == "none" for r in seasonal)
+    # and report_only references open no alert
+    assert build_alerts(rows, SEASONAL_SETTINGS) == []
+
+
+def test_seasonal_reference_catches_genuine_drift():
+    rows, by = _seasonal_rows(drift_at="2022-07")
+    assert by[("2022-07", "psi", "seasonal")]["severity"] == "critical"
+    assert by[("2022-07", "psi", "seasonal")]["confidence"] == "high"
+    alerts = build_alerts(rows, SEASONAL_SETTINGS)
+    assert {(a["reference"], a["metric"], a["first_seen"]) for a in alerts} == {
+        ("seasonal", "psi", "2022-07"), ("seasonal", "ks", "2022-07")}
+    # August is back to normal against prior Augusts: the episode closes after one batch
+    assert all((a["last_seen"], a["batches"], a["still_open"]) == ("2022-07", 1, False) for a in alerts)
+
+
+def test_report_only_is_validated():
+    with pytest.raises(ValueError, match="detector/reference"):
+        Settings.from_dict({**_raw_settings(), "alerts": {"min_severity": "info",
+                                                          "report_only": ["distribution_drift"]}})
+
+
+# --------------------------------------------------------------------------- dedup on the baseline
+
+
+def _baseline_condition(true_from: int, true_to: int, n: int):
+    """missing rate far from the baseline on batches [true_from, true_to], normal elsewhere."""
+    ids = [f"{2015 + i // 12}-{i % 12 + 1:02d}" for i in range(n)]
+    batches = [Batch(bid, 10_000, 0.99) for bid in ids]
+    missing = {"precipitation_in": {bid: (0.60 if true_from <= i <= true_to else 0.05)
+                                    for i, bid in enumerate(ids)}}
+    _, alerts = run_detection(batches, missing, {"precipitation_in": 0.05}, SETTINGS)
+    return ids, [a for a in alerts if a["reference"] == BASELINE]
+
+
+def test_twenty_consecutive_batches_give_exactly_one_alert_row():
+    ids, alerts = _baseline_condition(10, 29, 40)
+    assert len(alerts) == 1
+    a = alerts[0]
+    assert (a["first_seen"], a["last_seen"], a["batches"], a["still_open"]) == (ids[10], ids[29], 20, False)
+    assert a["severity"] == "critical"
+
+
+def test_condition_true_in_every_batch_is_one_open_alert():
+    ids, alerts = _baseline_condition(0, 39, 40)
+    assert len(alerts) == 1
+    a = alerts[0]
+    assert (a["first_seen"], a["last_seen"], a["batches"], a["still_open"]) == (ids[0], ids[-1], 40, True)
+
+
+# --------------------------------------------------------------------------- alerting policies
+
+
+def _policy(**alerts):
+    return Settings.from_dict({**_raw_settings(), "alerts": {"min_severity": "info", **alerts}})
+
+
+def _evals(severities, metric="row_count", detector="volume"):
+    return [{**_eval(f"2020-{i + 1:02d}", sev), "metric": metric, "detector": detector}
+            for i, sev in enumerate(severities)]
+
+
+def test_hysteresis_keeps_a_flapping_condition_one_alert():
+    flapping = ["warning", "none", "warning", "none", "none", "warning", "none", "none", "none", "none"]
+    assert len(build_alerts(_evals(flapping), _policy())) == 3          # close at once
+    alerts = build_alerts(_evals(flapping), _policy(close_after=3))
+    assert len(alerts) == 1
+    a = alerts[0]
+    # last_seen is the last ALERTING batch; batches counts alerting batches only
+    assert (a["first_seen"], a["last_seen"], a["batches"], a["still_open"]) == ("2020-01", "2020-06", 3, False)
+
+
+def test_hysteresis_pending_close_is_still_open():
+    alerts = build_alerts(_evals(["warning", "none", "none"]), _policy(close_after=3))
+    assert len(alerts) == 1 and alerts[0]["still_open"] is True
+
+
+def test_merged_metrics_form_one_condition():
+    psi_rows = _evals(["warning", "none", "none", "none"], metric="psi", detector="distribution_drift")
+    ks_rows = _evals(["none", "critical", "none", "none"], metric="ks", detector="distribution_drift")
+    separate = build_alerts(psi_rows + ks_rows, _policy())
+    assert len(separate) == 2
+    merged = build_alerts(psi_rows + ks_rows, _policy(merge_metrics=["distribution_drift"]))
+    assert len(merged) == 1
+    a = merged[0]
+    assert a["metric"] == "ks+psi"
+    assert (a["first_seen"], a["last_seen"], a["batches"], a["severity"]) == ("2020-01", "2020-02", 2, "critical")
+
+
+def test_min_severity_warning_ignores_info():
+    alerts = build_alerts(_evals(["info", "info", "warning", "info"]), _policy(min_severity="warning"))
+    assert [(a["first_seen"], a["last_seen"]) for a in alerts] == [("2020-03", "2020-03")]
+
+
+def test_close_after_is_validated():
+    with pytest.raises(ValueError, match="close_after"):
+        _policy(close_after=0)
+
+
+def test_categorical_drift_has_a_seasonal_reference():
+    ids = MONTHLY_IDS
+    batches = [Batch(bid, 10_000, 0.99) for bid in ids]
+    counts = {"sunrise_sunset": {
+        bid: ({"Day": 70, "Night": 30} if 4 <= int(bid[5:7]) <= 9 else {"Day": 40, "Night": 60})
+        for bid in ids}}
+    rows = detect_categorical(batches, counts, {"sunrise_sunset": {"Day": 0.55, "Night": 0.45}},
+                              SEASONAL_SETTINGS)
+    seasonal = [r for r in rows if r["reference"] == "seasonal" and r["status"] == SCORED]
+    assert seasonal and all(r["score"] == pytest.approx(0.0) for r in seasonal)
+    assert {r["status"] for r in rows if r["reference"] == "seasonal" and r["batch_id"][:4] == "2019"} == {INSUFFICIENT}

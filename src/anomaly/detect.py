@@ -14,6 +14,10 @@ Two references, because each is blind where the other sees:
     to a permanent step: after a few batches the new level IS the median (2019-04 on this data).
   * baseline — the fixed profiling baseline (whole dataset). Keeps seeing a lasting shift, but
     is blind to a short dip that stays close to the long-run level.
+  * seasonal — distribution_drift only, and its primary reference: the same calendar month in
+    all prior years, pooled. Monthly weather distributions differ from any reference mixing
+    seasons, so baseline and rolling are reported for numeric distributions but do not alert
+    (settings: alerts.report_only).
 volume and score_drop are rolling only: no fixed reference exists for them (volume grows
 structurally over 2016-2023; profiling computes no quality score).
 
@@ -42,7 +46,7 @@ SCORED = "scored"
 INSUFFICIENT = "insufficient_history"
 SKIPPED = "skipped_small_batch"
 NO_VALUES = "skipped_no_values"  # the column has no present value in this batch
-ROLLING, BASELINE = "rolling", "baseline"
+ROLLING, BASELINE, SEASONAL = "rolling", "baseline", "seasonal"
 NULL_KEY = "__NULL__"  # how profiling.build_baseline stores NULL
 OTHER = "__OTHER__"    # categories absent from the baseline
 
@@ -63,6 +67,12 @@ class Settings:
     ks: dict
     js_distance: dict
     min_alert_severity: str
+    # (detector, reference) pairs written to anomalies.csv but never opening an alert
+    report_only: frozenset = frozenset()
+    # An open alert closes after this many consecutive normal scored batches (1 = at once).
+    close_after: int = 1
+    # Detectors whose metrics form ONE alert condition (e.g. psi and ks of the same column).
+    merge_metrics: frozenset = frozenset()
 
     @classmethod
     def from_dict(cls, raw: dict) -> "Settings":
@@ -78,13 +88,21 @@ class Settings:
             ks=raw["ks"],
             js_distance=raw["js_distance"],
             min_alert_severity=raw["alerts"]["min_severity"],
+            report_only=frozenset(tuple(x.split("/")) for x in raw["alerts"].get("report_only", [])),
+            close_after=int(raw["alerts"].get("close_after", 1)),
+            merge_metrics=frozenset(raw["alerts"].get("merge_metrics", [])),
         )
+        if s.close_after < 1:
+            raise ValueError("alerts.close_after must be >= 1")
         for levels in (s.zscore, s.completeness_baseline, s.psi, s.ks, s.js_distance):
             unknown = set(levels) - set(SEVERITIES[1:])
             if unknown:
                 raise ValueError(f"Unknown severity level(s) {unknown} in settings")
         if s.min_alert_severity not in SEVERITIES[1:]:
             raise ValueError(f"alerts.min_severity must be one of {SEVERITIES[1:]}")
+        for pair in s.report_only:
+            if len(pair) != 2 or pair[1] not in (ROLLING, BASELINE, SEASONAL):
+                raise ValueError(f"alerts.report_only entries are 'detector/reference', got {pair}")
         return s
 
     @classmethod
@@ -148,13 +166,14 @@ def _frequencies(counts: dict[str, float]) -> dict[str, float] | None:
 
 
 def _row(batch_id, detector, metric, reference, column, observed=None, expected=None,
-         score=None, sev="none", status=SCORED, details="") -> dict:
+         score=None, sev="none", status=SCORED, details="", confidence="") -> dict:
     def num(v):
         return None if v is None or not math.isfinite(v) else round(float(v), 6)
     return {
         "batch_id": batch_id, "detector": detector, "metric": metric, "reference": reference,
         "column": column or "", "observed": num(observed), "expected": num(expected),
-        "score": num(score), "severity": sev, "status": status, "details": details,
+        "score": num(score), "severity": sev, "status": status, "confidence": confidence,
+        "details": details,
     }
 
 
@@ -233,50 +252,94 @@ def detect_completeness(
     return rows
 
 
-def _divergence_rows(batches, per_batch, baseline_dist, s: Settings, detector: str,
-                     column: str, measures, pool) -> list[dict]:
-    """Shared loop of the two drift detectors.
+@dataclass(frozen=True)
+class Reference:
+    """What a batch is compared with: (q, status, confidence, details) = provider(batch_id, prior).
 
-    per_batch: batch_id -> counts (array or dict); baseline_dist: proportions or None;
-    measures: [(metric, fn(p, q, reference) -> float, levels)]; pool: counts list -> pooled.
+    `prior` holds (batch_id, counts) of the earlier scored batches that had values. q is None
+    with status INSUFFICIENT when there is not enough history, with status None when this
+    reference does not exist for the column (then no row is written).
+    """
+    name: str
+    provider: object
+
+
+def _fixed(name: str, q, details: str = "") -> Reference:
+    return Reference(name, lambda _bid, _prior: (q, None, "", details))
+
+
+def _rolling(s: Settings, pool) -> Reference:
+    def provider(_bid, prior):
+        if len(prior) < s.window:
+            return None, INSUFFICIENT, "", f"{len(prior)} of {s.window} reference batches"
+        return pool([c for _, c in prior[-s.window:]]), SCORED, "", f"pooled previous {s.window} batches"
+    return Reference(ROLLING, provider)
+
+
+def _seasonal(pool) -> Reference:
+    """Same calendar month in every prior year, pooled.
+
+    A monthly batch of temperatures cannot match a whole-year distribution: against the fixed
+    baseline or a 12-month window, July drifts every year. Measured before this reference:
+    temperature_f PSI median 1.0 (baseline), critical in ~90% of batches.
+    """
+    def provider(bid, prior):
+        month = bid[5:7]
+        same = [(pb, c) for pb, c in prior if pb[5:7] == month]
+        if not same:
+            return None, INSUFFICIENT, "", f"no prior {month} batch"
+        years = ",".join(pb[:4] for pb, _ in same)
+        if len(same) == 1:
+            return pool([c for _, c in same]), SCORED, "low", f"same month, 1 prior year ({years}): low confidence"
+        return pool([c for _, c in same]), SCORED, "high", f"same month, {len(same)} prior years ({years})"
+    return Reference(SEASONAL, provider)
+
+
+def _divergence_rows(batches, per_batch, references: list[Reference], s: Settings,
+                     detector: str, column: str, measures) -> list[dict]:
+    """Shared loop of the drift detectors.
+
+    per_batch: batch_id -> counts (array or dict); measures: [(metric, fn(p, q, reference), levels)].
     """
     eligible = _eligible(batches, s)
-    rows, history = [], []
+    rows, prior = [], []
     for b in batches:
         bid = b.batch_id
         counts = per_batch.get(bid)
         if bid not in eligible:
             for metric, _, _ in measures:
-                for ref in (BASELINE, ROLLING):
-                    rows.append(_row(bid, detector, metric, ref, column, status=SKIPPED,
+                for ref in references:
+                    rows.append(_row(bid, detector, metric, ref.name, column, status=SKIPPED,
                                      details=f"{b.row_count} rows < min_batch_rows"))
             continue
         p = None if counts is None else (_frequencies(counts) if isinstance(counts, dict) else _proportions(counts))
-        rolling_ref = None
-        if len(history) >= s.window:
-            rolling_ref = pool(history[-s.window:])
+        resolved = [(ref.name, *ref.provider(bid, prior)) for ref in references]
         for metric, fn, levels in measures:
-            for ref, q in ((BASELINE, baseline_dist), (ROLLING, rolling_ref)):
+            for name, q, status, confidence, details in resolved:
                 if p is None:
-                    rows.append(_row(bid, detector, metric, ref, column, status=NO_VALUES,
+                    rows.append(_row(bid, detector, metric, name, column, status=NO_VALUES,
                                      details="no present value in this batch"))
-                elif ref == ROLLING and q is None:
-                    rows.append(_row(bid, detector, metric, ref, column, status=INSUFFICIENT,
-                                     details=f"{len(history)} of {s.window} reference batches"))
+                elif q is None and status == INSUFFICIENT:
+                    rows.append(_row(bid, detector, metric, name, column, status=INSUFFICIENT,
+                                     details=details))
                 elif q is None:
-                    continue  # no baseline for this column
+                    continue  # this reference does not exist for the column
                 else:
-                    value = fn(p, q, ref)
-                    rows.append(_row(bid, detector, metric, ref, column, score=value,
-                                     sev=severity(value, levels),
-                                     details="" if ref == BASELINE else f"pooled previous {s.window} batches"))
+                    value = fn(p, q, name)
+                    rows.append(_row(bid, detector, metric, name, column, score=value,
+                                     sev=severity(value, levels), confidence=confidence,
+                                     details=details))
         if p is not None:
-            history.append(counts)
+            prior.append((bid, counts))
     return rows
 
 
 def detect_distribution(batches, numeric_counts, s: Settings) -> list[dict]:
-    """PSI and binned KS of each numeric column, against the baseline and the rolling window.
+    """PSI and binned KS of each numeric column against three references.
+
+    seasonal (primary, raises alerts): the same calendar month in all prior years, pooled.
+    baseline and rolling: reported for context; settings `alerts.report_only` keeps them from
+    opening alerts, because both mix seasons and would flag every summer and winter.
 
     numeric_counts: column -> batch_id -> counts per decile bin. The baseline proportions are
     the counts pooled over every batch (the profiling population, binned on its own deciles).
@@ -290,8 +353,10 @@ def detect_distribution(batches, numeric_counts, s: Settings) -> list[dict]:
     rows = []
     for column in sorted(numeric_counts):
         per_batch = numeric_counts[column]
-        baseline = pool(list(per_batch.values()))
-        rows += _divergence_rows(batches, per_batch, baseline, s, "distribution_drift", column, measures, pool)
+        references = [_seasonal(pool), _fixed(BASELINE, pool(list(per_batch.values()))),
+                      _rolling(s, pool)]
+        rows += _divergence_rows(batches, per_batch, references, s, "distribution_drift",
+                                 column, measures)
     return rows
 
 
@@ -328,8 +393,11 @@ def detect_categorical(batches, categorical_counts, baseline_freq, s: Settings) 
                 p = grouped
             return js_distance(p, q)
 
-        rows += _divergence_rows(batches, per_batch, base, s, "categorical_drift", column,
-                                 [("js_distance", measure, s.js_distance)], pool)
+        # seasonal is primary (sunrise_sunset, weather_condition follow the seasons); baseline
+        # and rolling are report_only in settings, as for numeric distributions
+        references = [_seasonal(pool), _fixed(BASELINE, base), _rolling(s, pool)]
+        rows += _divergence_rows(batches, per_batch, references, s, "categorical_drift", column,
+                                 [("js_distance", measure, s.js_distance)])
     return rows
 
 
@@ -341,34 +409,53 @@ def build_alerts(anomalies: list[dict], s: Settings) -> list[dict]:
 
     A condition = (detector, metric, reference, column). It opens on the first scored batch at
     or above `min_severity`, stays open while the following scored batches stay at or above it,
-    and closes on the first scored batch below. Skipped and insufficient_history batches carry
-    no information: they neither extend nor close an episode.
-    Alerts opening on the same batch share an incident_id: one event seen by several detectors.
+    and closes after `close_after` consecutive scored batches below it (hysteresis: a condition
+    hovering around its threshold stays one alert instead of reopening every other month).
+    For a detector in `merge_metrics`, its metrics form one condition (metric "ks+psi"): a batch
+    alerts when any of them does, at the worst of their severities.
+    Skipped and insufficient_history batches carry no information: they neither extend nor
+    close an episode. Alerts opening on the same batch share an incident_id: one event seen by
+    several detectors. Evaluations of a report_only (detector, reference) never open an alert.
     """
     threshold = SEVERITIES.index(s.min_alert_severity)
     by_key: dict[tuple, list[dict]] = {}
     for r in anomalies:
-        by_key.setdefault((r["detector"], r["metric"], r["reference"], r["column"]), []).append(r)
+        if (r["detector"], r["reference"]) in s.report_only or r["status"] != SCORED:
+            continue
+        metric = None if r["detector"] in s.merge_metrics else r["metric"]
+        by_key.setdefault((r["detector"], metric, r["reference"], r["column"]), []).append(r)
 
     alerts = []
-    for key, rows in by_key.items():
-        rows.sort(key=lambda r: r["batch_id"])
-        episode = None
+    for (detector, metric, reference, column), rows in by_key.items():
+        if metric is None:
+            metric = "+".join(sorted({r["metric"] for r in rows}))
+        key = (detector, metric, reference, column)
+        # one representative evaluation per batch: the worst (merged metrics share a batch)
+        worst_of_batch: dict[str, dict] = {}
         for r in rows:
-            if r["status"] != SCORED:
-                continue
+            current = worst_of_batch.get(r["batch_id"])
+            if current is None or SEVERITIES.index(r["severity"]) > SEVERITIES.index(current["severity"]):
+                worst_of_batch[r["batch_id"]] = r
+
+        episode, normal_run = None, 0
+        for batch_id in sorted(worst_of_batch):
+            r = worst_of_batch[batch_id]
             level = SEVERITIES.index(r["severity"])
             if level >= threshold:
                 if episode is None:
                     episode = {"first": r, "last": r, "worst": r, "batches": 0}
                 episode["last"] = r
                 episode["batches"] += 1
+                normal_run = 0
                 if level > SEVERITIES.index(episode["worst"]["severity"]):
                     episode["worst"] = r
             elif episode is not None:
-                alerts.append(_alert(key, episode, still_open=False))
-                episode = None
+                normal_run += 1
+                if normal_run >= s.close_after:
+                    alerts.append(_alert(key, episode, still_open=False))
+                    episode, normal_run = None, 0
         if episode is not None:
+            # also open when the last batches are normal but fewer than close_after
             alerts.append(_alert(key, episode, still_open=True))
     alerts.sort(key=lambda a: (a["first_seen"], a["source_detector"], a["metric"], a["reference"], a["column"]))
     return alerts
@@ -391,6 +478,7 @@ def _alert(key, episode, still_open: bool) -> dict:
         f"at {first['batch_id']}; worst {worst['severity']} (score {_fmt(worst['score'])}) "
         f"at {worst['batch_id']}; {episode['batches']} batch(es)"
         + (", still open" if still_open else f", closed after {episode['last']['batch_id']}")
+        + ("; opened on low-confidence evidence (1 prior year)" if first.get("confidence") == "low" else "")
     )
     return {
         "batch_id": first["batch_id"],

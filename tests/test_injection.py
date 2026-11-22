@@ -111,7 +111,7 @@ def _changed_ids(source: pd.DataFrame, corrupted: pd.DataFrame) -> set[str]:
 
 
 def _ids(entry: dict) -> set[str]:
-    return set(entry["row_ids"].split(";")) if entry["row_ids"] else set()
+    return set(entry["row_ids"])
 
 
 # --------------------------------------------------------------------------- per fault type
@@ -315,23 +315,56 @@ def test_run_injection_end_to_end(spark, source, catalogue, tmp_path):
     faults = [{**f, "batch": BATCH, "rate": 0.05} for f in ALL_FAULTS]
     config = load_injection_config(_config(tmp_path, faults), catalogue)
 
-    run_injection(config, catalogue, bronze, tmp_path / "injected", tmp_path / "logs", spark=spark)
+    entries = run_injection(config, catalogue, bronze, tmp_path / "injected", tmp_path / "logs",
+                            spark=spark)[BATCH]
     first = _digest(tmp_path / "injected")
-    log_first = (tmp_path / "logs" / f"{BATCH}.csv").read_bytes()
+    logs_first = _digest(tmp_path / "logs")
 
     assert _digest(bronze) == before, "the source must be untouched"
     # laid out like bronze: the pipeline finds the batch as is
     assert [b.batch_id for b in list_batches(tmp_path / "injected" / BATCH)] == [BATCH]
 
     logged = pd.read_csv(tmp_path / "logs" / f"{BATCH}.csv", dtype=str, keep_default_na=False)
-    assert list(logged.columns) == ["batch_id", "fault_type", "column", "target_rule_ids",
-                                    "rows_affected", "row_ids", "params", "seed"]
+    assert list(logged.columns) == ["batch_id", "fault_id", "fault_type", "column",
+                                    "target_rule_ids", "rows_affected", "params", "seed"]
     assert list(logged["fault_type"]) == [f["type"] for f in ALL_FAULTS]
+    assert list(logged["fault_id"]) == [f"{BATCH}-F{k:02d}" for k in range(1, len(ALL_FAULTS) + 1)]
 
-    # rerun: byte-identical data and log
+    # long file: one line per (row, target rule); rows of a fault without target appear once
+    long = pd.read_csv(tmp_path / "logs" / "row_faults.csv", dtype=str, keep_default_na=False)
+    assert list(long.columns) == ["batch_id", "fault_id", "fault_type", "target_rule_id", "row_id"]
+    for e in entries:
+        lines = long[long["fault_id"] == e["fault_id"]]
+        targets = e["target_rule_ids"].split(";") if e["target_rule_ids"] else [""]
+        assert len(lines) == e["rows_affected"] * len(targets), e["fault_type"]
+        for t in targets:
+            assert set(lines.loc[lines["target_rule_id"] == t, "row_id"]) == _ids(e)
+    swap = long[long["fault_type"] == "swap_coordinates"]
+    assert set(swap["target_rule_id"]) == {"VAL_LAT", "VAL_LNG"}
+
+    # rerun: byte-identical data, summary and long file
     run_injection(config, catalogue, bronze, tmp_path / "injected", tmp_path / "logs", spark=spark)
     assert _digest(tmp_path / "injected") == first
-    assert (tmp_path / "logs" / f"{BATCH}.csv").read_bytes() == log_first
+    assert _digest(tmp_path / "logs") == logs_first
+
+
+def test_reinjecting_one_batch_keeps_the_others_in_the_long_file(spark, source, catalogue, tmp_path):
+    bronze = tmp_path / "bronze"
+    _write_bronze(bronze, source)
+    july = tmp_path / "bronze" / "start_year=2022" / "start_month=7"
+    july.mkdir(parents=True)
+    july_df = source.assign(id=source["id"].str.replace("A-", "J-"))
+    pq.write_table(pa.Table.from_pandas(july_df, schema=pa.schema([(c, pa.string()) for c in CONTRACT]),
+                                        preserve_index=False), july / "part-00000.parquet")
+    faults = [{"type": "null_out", "column": "city", "batch": BATCH, "rate": 0.1},
+              {"type": "drop_fraction", "batch": "2022-07", "rate": 0.2}]
+    config = load_injection_config(_config(tmp_path, faults), catalogue)
+    run_injection(config, catalogue, bronze, tmp_path / "inj", tmp_path / "logs", spark=spark)
+    run_injection(config, catalogue, bronze, tmp_path / "inj", tmp_path / "logs",
+                  only_batch="2022-07", spark=spark)
+
+    long = pd.read_csv(tmp_path / "logs" / "row_faults.csv", dtype=str, keep_default_na=False)
+    assert long.groupby("batch_id").size().to_dict() == {BATCH: 20, "2022-07": 40}
 
 
 def test_never_writes_into_bronze(source, tmp_path):

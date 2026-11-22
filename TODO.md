@@ -1,6 +1,6 @@
 # TODO — Big Data Observability Platform (US Accidents 2016–2023)
 
-**Mode:** individual · **Deadline:** Wed 25 Nov 2026 (assumed: 7 days from 18 Nov) · **Budget:** ~4–6 h/day
+**Mode:** individual · **Deadline:** Wed 25 Nov · **Target: finish Sun 22 Nov** · Updated 13:30 — parts 1–4 done, docs 00–04 and 07 written
 **Environment:** Docker + WSL2 · **Deliverable:** GitHub repo + full Markdown documentation (steps + justification of every choice)
 **Languages:** code, comments, commits and README in English · project documentation (`docs/`) in French
 
@@ -9,6 +9,19 @@ Legend: **[MUST]** required by the brief · **[EXTRA]** planned differentiator (
 ---
 
 ## 0. Strategy
+
+### Scope rule
+- Everything **[MUST]** done by Tue 24 Nov evening. Wed 25 = finish docs and submit.
+- **[EXTRA]** items are kept only while the day's **[MUST]** items are on track — see the cut line at the end of section 2.
+- Each day ends with its `docs/` file written. The documentation is graded, so it is not a final chore.
+
+### Division of work
+- **Design, review, French docs** — decided and written here, then validated against real output.
+- **Implementation, tests, debugging** — Claude Code, from a spec with objective acceptance criteria.
+- `CLAUDE.md` carries the non-negotiable decisions into every Claude Code session.
+- A part is accepted only when it has been run on **real data** and the output matches a prediction made
+  beforehand. Fixture tests prove the code does what it was told; the acceptance check proves it was
+  told the right thing. Both catalogue gaps found so far were found this way, not by reading code.
 
 ### Stack (to be justified in `docs/00_architecture_and_choices.md`)
 | Need | Choice | Why (short) | Alternative compared |
@@ -19,12 +32,6 @@ Legend: **[MUST]** required by the brief · **[EXTRA]** planned differentiator (
 | Metrics store | Parquet/CSV tables in `exports/` | Power BI reads them directly | PostgreSQL (if time) |
 | Dashboard | **Power BI Desktop (Windows host)** | Imposed by the brief | — |
 | Orchestration | `Makefile` + `docker compose run` | Reproducible, minimal | Airflow (overkill for 7 days) |
-
-### Scope rule
-- Everything **[MUST]** + **[EXTRA]** must be done by end of **Day 6 (Mon 23 Nov)**.
-- Day 7 = documentation, clean-clone test, polish. **Wed 25 = buffer only.**
-- **[STRETCH]** items start only if Day 6 ends with everything else done.
-- **Cut line if behind** (drop in this order): Isolation Forest comparison → quarantine table → YAML rules → Source/State drill-down.
 
 ### Working rule for documentation
 Write the doc **while** working, not at the end. After each phase, add to its `docs/` file: *what I did → why this choice → alternatives rejected → result*.
@@ -73,89 +80,73 @@ dq-observability/
 
 ---
 
-## 2. Day-by-day plan
+## 2. Plan
 
-### Day 1 — Wed 18 Nov (afternoon/evening) · Setup
-- [x] **[MUST]** Create GitHub repo + folder structure + `.gitignore` (never commit the ~3 GB data)
-- [ ] **[MUST]** Configure WSL2 memory (`.wslconfig`, ≥ 8 GB if the machine allows) — snippet in the README; keep the repo in the WSL filesystem, not `/mnt/c`
-- [x] **[MUST]** Write `Dockerfile` + `docker-compose.yml` (PySpark + DuckDB + pandas/matplotlib/scikit-learn)
-- [ ] **[MUST]** Run `make build` and check the image builds on your machine
-- [x] **[MUST]** `scripts/download_data.sh` for reproducibility (Kaggle API, or manual download into `data/raw/`)
-- [ ] **[MUST]** Run `make download` to get the dataset
-- [x] **[MUST]** `pipeline/convert_to_parquet.py`: CSV → Parquet partitioned by year/month, writes `results/conversion_stats.json` (tested on synthetic data)
-- [ ] **[MUST]** Run `make convert` on the full dataset; copy the numbers into `docs/00` section 4 (**first experiment data point**)
-- [x] **[MUST]** Start `docs/00_architecture_and_choices.md` (stack table, architecture diagram, decisions)
-- [ ] **[MUST]** Check `config/schema.yml` against the real CSV header (see `contract_columns_missing` / `columns_not_in_contract` in the stats file)
-- **Done when:** `make profile` can read the Parquet inside the container.
+### Done — setup and ingestion
+- [x] Repo, Docker image, container runs as host user, `make test` green, pushed
+- [x] CSV header validated against `config/schema.yml` → identical
+- [x] `make convert`: 7 728 394 rows, 3058 MB → 796 MB (**3.84×**), 154 s, 87 partitions
+- [x] `docs/00` — architecture, stack justification, image/container lifecycle, measured figures
 
-### Day 2 — Thu 19 Nov · Part 1 Profiling
-- [ ] **[MUST]** Row/column counts, schema and data types
-- [ ] **[MUST]** Missing rate per attribute; duplicate detection (on `ID` and on full-row)
-- [ ] **[MUST]** Numeric distributions (describe + quantiles via `approxQuantile`) and categorical distributions (top-N, cardinality)
-- [ ] **[MUST]** Outlier identification (IQR/MAD) on numeric columns (temperature, humidity, visibility, wind speed, pressure, distance…)
-- [ ] **[MUST]** Save profiling output as a **baseline** table (reference for drift detection later)
-- [ ] **[EXTRA]** Profile **by `Source` and by `State`** (does quality differ by origin?)
-- [ ] **[MUST]** Write `docs/01_profiling.md` with key findings and charts
-- [ ] **[MUST]** Draft the list of quality rules (name, dimension, column(s), condition, severity) — see Day 3
-- **Done when:** baseline table exists, doc 01 written, rule list drafted.
+### Done — part 1, profiling
+- [x] Presence vs readability measured separately; **0 duplicates, 0 unreadable values**
+- [x] Sentinels found: −89 °F / 207 °F, 0 and 58,63 inHg, 1087 mph, 140 mi
+- [x] Full run 258,7 s, peak 4,9 GB; baseline saved for drift
+- [x] Null-safe row hash (found in review); `docs/01` written
 
-### Day 3 — Fri 20 Nov · Part 2 Quality rules
-Cover the 5 dimensions; **each rule returns: `rule_id, dimension, failed_count, total_count, conformity_rate, severity`.**
-- [ ] **[MUST]** Completeness: required fields not null (`ID`, `Start_Time`, coordinates, `State`…)
-- [ ] **[MUST]** Uniqueness: duplicate `ID`, duplicate full records
-- [ ] **[MUST]** Validity: `Severity` ∈ {1..4}; lat/lng within US bounds; humidity 0–100; temperature/visibility/pressure plausible ranges; `State` in valid list
-- [ ] **[MUST]** Consistency: `End_Time ≥ Start_Time`; `Weather_Timestamp` close to `Start_Time`; `Wind_Chill ≤ Temperature` (approx.); `Sunrise_Sunset` vs time of day
-- [ ] **[MUST]** Conformity: timestamp format, numeric types, zipcode format, boolean columns really boolean
-- [ ] **[EXTRA]** Declare rules in `config/rules.yml` (id, dimension, severity, weight) and load them in a generic Spark rule engine → adding a rule = adding YAML, not code
-- [ ] **[MUST]** Global quality score: weighted average of the 5 dimension scores; **document and justify the weights**
-- [ ] **[EXTRA]** Quarantine output: write failed records (with failed rule ids) to a separate Parquet table
-- [ ] **[EXTRA]** Score and rule results per `Source` / `State` (drill-down)
-- [ ] **[MUST]** Write `docs/02_quality_rules.md` (rule catalogue table + score formula)
-- **Done when:** one command computes all rules + the global score on the full dataset.
+### Done — part 2, quality rules
+- [x] `config/rules.yml`: 49 declarative rules, 5 dimensions, 8 rule types
+- [x] Engine: 2 Spark jobs per batch regardless of rule count; `coverage` and `records_affected`
+- [x] Catalogue gap found by acceptance check → discrimination between batches improved **422×**
+- [x] Full dataset: global score 0,9858; the 548 sentinel records surface
+- [x] `docs/02` written with the measured before/after
 
-### Day 4 — Sat 21 Nov · Part 4 Big Data processing (pipeline)
-- [ ] **[MUST]** Micro-batch simulator: cut data into ordered batches by `Start_Time` (e.g. one batch per month ≈ 90 batches, or per week); document why that cut
-- [ ] **[MUST]** Pipeline loop: for each batch → run rules → compute metrics → append to metrics tables
-- [ ] **[MUST]** Metrics tables: `batch_metrics` (records, score, per-dimension scores, time), `rule_results`, `attribute_completeness`, plus empty `anomalies` and `alerts` tables for Day 5
-- [ ] **[MUST]** Define the **export schema** for Power BI now (so the dashboard can start early)
-- [ ] **[MUST]** Log execution time and memory per batch (feeds the experiments)
-- [ ] **[MUST]** Write `docs/04_big_data_processing.md` (architecture, why Spark, why this batch cut, why no HDFS)
-- **Done when:** `make pipeline` runs end-to-end and fills the metrics tables.
+### Done — part 4, micro-batch pipeline
+- [x] 87 monthly batches, chronological, resumable; 5 tables in `exports/`
+- [x] 580,4 s total; fixed cost **3,46 s per batch** = 57 % of a median batch
+- [x] `docs/04` written, including the rejected single-pass alternative (7× faster)
 
-### Day 5 — Sun 22 Nov · Part 3 Anomalies + fault injection
-- [ ] **[EXTRA]** Fault & drift **injector** (config-driven): inject known faults into chosen batches — nulls, duplicates, swapped lat/lng, `End_Time < Start_Time`, out-of-range values, volume drop/spike, shifted temperature distribution, a new category value. Save an **injection log** (ground truth)
-- [ ] **[MUST]** Volume anomaly: seasonal robust z-score (median/MAD vs the same period history) on records per batch
-- [ ] **[MUST]** Distribution drift: **PSI + KS test** (numeric), **chi-square or Jensen-Shannon** (categorical) vs the baseline
-- [ ] **[MUST]** Abnormal numeric values: IQR/MAD per batch (scalable in Spark)
-- [ ] **[EXTRA]** Isolation Forest on a sample as a **comparison method** (precision/recall vs IQR/MAD)
-- [ ] **[MUST]** Alert logic: severity levels (info/warning/critical) from thresholds in `settings.yml`; write to `alerts` table; no duplicate alerts for the same issue
-- [ ] **[MUST]** Write `docs/03_anomaly_and_drift.md` (methods, thresholds, **justification of the choice**, alternatives)
-- **Done when:** injected faults show up in `anomalies`/`alerts`.
+### Done — part 3, anomalies, drift and injection
+- [x] 5 detectors, 3 reference types, 16 704 evaluations
+- [x] Seasonal reference: temperature PSI 1,0 → **0,048**, flagged share 90 % → 21 %
+- [x] Injector: 8 fault types, seeded, long-format ground truth; contamination trap found and fixed
+- [x] Alert dedup, hysteresis, incident grouping — `INC-2020-07` links 3 detectors to one cause
+- [x] `docs/03` written
+- [x] Alerting policies + categorical seasonal reference: **487 → 156 alerts** in 46 incidents
+      (volume 6, score_drop 2, completeness 64, distribution 60, categorical 24); two runs
+      byte-identical; the two pinned z-scores unchanged
+- [x] `docs/03` §9 updated with the totals and a per-policy table
 
-### Day 6 — Mon 23 Nov · Experiments + dashboard
-- [ ] **[MUST]** Experiment A — **performance vs volume**: 10/25/50/100 % of data → time, memory, throughput
-- [ ] **[MUST]** Experiment B — **two approaches**: Spark vs DuckDB (same rules, same data) → time, memory, code complexity
-- [ ] **[EXTRA]** Experiment C — Spark configurations: `local[1]`, `local[2]`, `local[4]`, shuffle partitions
-- [ ] **[MUST]** Experiment D — detection quality on injected faults: precision / recall / F1 for the rules and for each detector; anomaly counts and rates
-- [ ] **[MUST]** Export final tables to `exports/` (CSV or Parquet)
-- [ ] **[MUST]** Power BI (Windows host reading `exports/` via `\\wsl$\...` or a copied folder): records analyzed, global score, completeness per attribute, errors per category, quality over time, anomalies + alerts (use a simple star schema: batch/date, rule, attribute)
-- [ ] **[MUST]** Write `docs/06_experiments.md` (tables + figures + interpretation)
-- **Done when:** all experiments have a result table and the dashboard shows real data.
+### In progress — experiments (Claude Code)
+- [ ] **[MUST]** Experiment A — re-running. First attempt crashed at 100 % (OOM from two parallel
+      runs). **Session-to-session variance measured at 1,47×** on identical work, constant across
+      data sizes → CPU state, not caching or contention. Report **ratios, not absolute seconds**,
+      with the within-run spread as error bars.
+- [ ] **[MUST]** Experiment C — `local[1]` / `[2]` / `[4]` / `[8]` (running, ~30–40 min)
+- [ ] **[MUST]** Experiment D — precision/recall/F1 per rule **by row-level join**, plus a
+      threshold sweep producing precision/recall curves
+- [ ] **[EXTRA]** Score decomposition → `exports/score_contributions.csv`
+- [ ] **[EXTRA]** Schema drift + one injected schema fault
+- [ ] **[STRETCH]** Experiment B — Spark vs DuckDB on the same catalogue
 
-### Day 7 — Tue 24 Nov · Finish, document, verify
-- [ ] **[MUST]** Finalize the dashboard: first page readable in 10 seconds (score, trend, active alerts); add screenshots to `dashboard/` and `docs/05_dashboard.md`
-- [ ] **[MUST]** Write `docs/07_conclusion_and_limits.md` (what worked, limits, what I would do at real scale: HDFS, Kafka/Structured Streaming, orchestration)
-- [ ] **[MUST]** `README.md`: overview, architecture diagram, prerequisites (Docker + WSL), exact run commands, results summary
-- [ ] **[MUST]** Consistency check: every number in the docs matches the output files
-- [ ] **[MUST]** **Clean-clone test**: clone the repo in a new folder, follow the README only, confirm it runs
-- [ ] **[MUST]** Confirm no data or secrets are committed; tag the release (`v1.0`)
+### Remaining — today
+- [x] `docs/07` — conclusion, limits, Great Expectations comparison, scale-up path
+- [x] `make verify` — end-to-end consistency check of the outputs and deliverables
+- [ ] **[MUST]** Run `make verify` and fix anything it reports **before** starting Power BI
+- [ ] **[MUST]** Power BI dashboard — follow `dashboard/GUIDE.md`. **Only non-delegable task.**
+      Sections 2.2 and 2.4 first: the decimal separator and the date column both fail silently.
+- [ ] **[MUST]** `docs/05` — dashboard design, data model, the row-weighted score decision
+- [ ] **[MUST]** `docs/06` — experiment protocol and results
+- [ ] **[MUST]** Clean-clone test — do it early, not at midnight
+- [ ] **[MUST]** Final `make verify` + spot-check the figures quoted in the docs
+- [ ] **[MUST]** Confirm no data or secrets tracked; push; tag `v1.0`
 
-### Wed 25 Nov — Deadline / buffer
-- [ ] Final push and submission. No new features.
+### Cut line if the day runs short
+Drop in this order: Experiment B → schema drift → score decomposition → Experiment C.
+**Never cut:** Experiment D (the injector exists for it), the Power BI dashboard (part 5 of the
+brief), or the documentation.
 
----
-
-## 3. Stretch backlog (only if Day 6 is complete)
+## 3. Stretch backlog (unlikely in 4 days — mention in `docs/07` as future work)
 Ordered by value for effort:
 1. [ ] **Schema drift detection** — columns added/removed/retyped between batches (cheap, 1 h)
 2. [ ] **Alert delivery** — Telegram/Slack/email webhook from the `alerts` table (1–2 h)
@@ -167,16 +158,21 @@ Ordered by value for effort:
 ---
 
 ## 4. Decision log checklist (each must appear in the docs with a justification)
-- [ ] Why Spark as main engine, and what DuckDB/Polars shows in comparison
-- [ ] Why Parquet (partitioning scheme) and why no HDFS on a single machine
-- [ ] Why Docker + WSL2 instead of a VM
-- [ ] How the micro-batches are cut and why
-- [ ] The global score formula and weights
-- [ ] Anomaly method(s) chosen, thresholds, and why over the alternatives
-- [ ] How the faults were injected and why the benchmark is valid
-- [ ] Dashboard data model and page design
-
----
+- [x] Spark as main engine; Parquet, no HDFS; bronze stored as text — `docs/00` §3.1–3.3
+- [x] Docker + WSL2 over a VM; image vs container lifecycle — `docs/00` §3.7–3.8
+- [x] Why the IQR outlier method is inadequate here — `docs/01` §7
+- [x] Why a global z-score fails on this volume series — `docs/01` §8
+- [x] Evaluation scope: only completeness looks at absence — `docs/02` §2
+- [x] Score formula, weights, and the rejected record-level alternative — `docs/02` §5
+- [x] How the catalogue gap was found and fixed — `docs/02` §4
+- [x] Micro-batch cutting, and the rejected single grouped pass — `docs/04` §2, §5.2
+- [x] Reference choice: global vs rolling vs seasonal — `docs/03` §3
+- [x] Jensen-Shannon over chi-square at this sample size — `docs/03` §5
+- [x] Injection design and the contamination trap — `docs/03` §8
+- [ ] Experiment protocol: separate processes, discarded warm-up, ratios over absolutes — `docs/06`
+- [ ] Dashboard data model and the row-weighted global score — `docs/05`
+- [x] Comparison with Great Expectations — `docs/07` §5
+- [x] Limits: data, methodology, measurement — `docs/07` §4
 
 ## 5. Risks & mitigations
 | Risk | Mitigation |
@@ -185,4 +181,5 @@ Ordered by value for effort:
 | Slow I/O on `/mnt/c` | Keep repo + data in the WSL filesystem |
 | Power BI can't read the WSL path | Export to a folder reachable from Windows (`\\wsl$\<distro>\...`) or copy `exports/` |
 | Running out of time | Follow the cut line in Section 0; docs are written as I go |
-| Real data too clean to show anomalies | Fault injector (Day 5) provides ground truth |
+| Real data too clean to show anomalies | Confirmed: 0 duplicates, 0 unreadable values. The injector provides the ground truth, and two **real** anomalies (2020-07 volume collapse, 2017→2022 completeness drift) give the detectors genuine signal to find |
+| Score too flat to be useful on the dashboard | Found and fixed on day 5: the catalogue missed the dataset's worst columns. Discrimination between batches improved 337× |

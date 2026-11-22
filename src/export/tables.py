@@ -49,13 +49,14 @@ ANOMALIES = {
     "batch_id": "text",
     "detector": "text",     # volume | score_drop | completeness_drift | distribution_drift | categorical_drift
     "metric": "text",       # row_count | global_score | missing_rate | psi | ks | js_distance
-    "reference": "text",    # rolling | baseline  (added: every detector reports both where applicable)
+    "reference": "text",    # rolling | baseline | seasonal  (added: detectors report every reference)
     "column": "text",       # source column, empty for batch-level metrics (added)
     "observed": "decimal",
     "expected": "decimal",  # rolling median / baseline value; empty for divergences
     "score": "decimal",     # robust z, absolute deviation, PSI, KS D or JS distance
     "severity": "text",     # none | info | warning | critical
-    "status": "text",       # scored | insufficient_history | skipped_small_batch  (added)
+    "status": "text",       # scored | insufficient_history | skipped_small_batch | skipped_no_values (added)
+    "confidence": "text",   # seasonal reference only: high (>= 2 prior years) | low (1 prior year)
     "details": "text",
 }
 

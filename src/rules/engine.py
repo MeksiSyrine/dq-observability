@@ -434,6 +434,49 @@ def failing_row_ids(df: DataFrame, catalogue: Catalogue, id_column: str = "id") 
     return {r[0] for r in df.filter(any_failed).select(id_column).collect()}
 
 
+def failing_rows_by_rule(df: DataFrame, catalogue: Catalogue, id_column: str = "id") -> dict[str, set[str]]:
+    """Ids of the rows each rule flags: the row-level view behind failed_count.
+
+    Row-level rules: one Spark job, each row carrying the array of rules it fails.
+    Uniqueness rules: every row of a duplicated group is flagged (failed_count counts only the
+    surplus copies; at row level, the copies are indistinguishable). One window per rule.
+    Used by experiment D to join rule flags with the injection ground truth.
+    """
+    flagged: dict[str, set[str]] = {r.id: set() for r in catalogue.rules}
+
+    row_rules = [r for r in catalogue.rules if r.type not in UNIQUENESS_TYPES]
+    if row_rules:
+        markers = []
+        for rule in row_rules:
+            conds = [F.coalesce(c, F.lit(False)) for _, c in _row_level_conditions(rule)]
+            any_failed = conds[0]
+            for c in conds[1:]:
+                any_failed = any_failed | c
+            markers.append(F.when(any_failed, F.lit(rule.id)))
+        failed = F.array_compact(F.array(*markers))
+        pairs = (df.select(F.col(id_column).alias("_id"), failed.alias("_rules"))
+                 .filter(F.size("_rules") > 0)
+                 .select("_id", F.explode("_rules").alias("_rule")))
+        for r in pairs.collect():
+            flagged[r["_rule"]].add(r["_id"])
+
+    from pyspark.sql import Window
+
+    for rule in catalogue.rules:
+        if rule.type == "unique":
+            c = rule.columns[0]
+            scoped = df.filter(_is_present(c)).select(F.col(id_column).alias("_id"), F.col(c).alias("_k"))
+        elif rule.type == "unique_row":
+            scoped = df.select(F.col(id_column).alias("_id"),
+                               row_hash(_row_hash_columns(df, rule)).alias("_k"))
+        else:
+            continue
+        dup = (scoped.withColumn("_n", F.count(F.lit(1)).over(Window.partitionBy("_k")))
+               .filter(F.col("_n") > 1).select("_id"))
+        flagged[rule.id] = {r["_id"] for r in dup.collect()}
+    return flagged
+
+
 # --------------------------------------------------------------------------- scoring
 
 

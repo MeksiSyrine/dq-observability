@@ -13,7 +13,12 @@ Outputs:
         laid out like bronze, so the unchanged pipeline can run on it:
         python -m pipeline.run_batches --input data/injected/<batch_id> --exports <dir>
     results/injection/<batch_id>.csv
-        batch_id, fault_type, column, target_rule_ids, rows_affected, row_ids, params, seed
+        one row per fault: batch_id, fault_id, fault_type, column, target_rule_ids,
+        rows_affected, params, seed
+    results/injection/row_faults.csv
+        one line per (affected row, target rule), all batches: batch_id, fault_id,
+        fault_type, target_rule_id, row_id. This is what experiment D joins with the rows
+        each rule flags to compute precision and recall per rule.
 
 Why pandas and not Spark: injection works on one month (at most ~130k rows) and must be exact
 and reproducible row by row. A seeded NumPy generator over rows sorted by `id` gives the same
@@ -50,20 +55,28 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import yaml
+from pyspark.sql import SparkSession
 
 from common.config import CONFIG_DIR, path_from_settings
 from common.schema import load_contract
-from pyspark.sql import SparkSession
-
 from common.spark import get_spark
+from export import tables
 from pipeline.run_batches import HIVE_NULL, Batch, list_batches, read_batch
 from rules.engine import Catalogue, Rule, failing_row_ids, load_catalogue
 
 log = logging.getLogger("injection")
 
 ID_COLUMN = "id"
-LOG_COLUMNS = ["batch_id", "fault_type", "column", "target_rule_ids", "rows_affected",
-               "row_ids", "params", "seed"]
+# Summary: one row per fault. The affected ids are in ROW_FAULTS_FILE, joined on fault_id: a
+# single semicolon-joined cell reached 1.3 MB for a 148k-row drift, beyond Python csv's default
+# field limit (131072) and Excel's cell limit (32767).
+LOG_COLUMNS = ["batch_id", "fault_id", "fault_type", "column", "target_rule_ids", "rows_affected",
+               "params", "seed"]
+# Long format: one line per (affected row, target rule). Faults with no target rule
+# (drop_fraction, shift_distribution) have one line per row with an empty target_rule_id.
+ROW_FAULTS_FILE = "row_faults.csv"
+ROW_FAULTS = {"batch_id": "text", "fault_id": "text", "fault_type": "text",
+              "target_rule_id": "text", "row_id": "text"}
 LIST_SEPARATOR = ";"
 
 FAULT_TYPES = frozenset({
@@ -410,7 +423,7 @@ def inject(
     duplicated: list[tuple[np.ndarray, int]] = []
     entries = []
 
-    for fault in faults:
+    for k, fault in enumerate(faults, start=1):
         eligible = _eligible(fault, df, catalogue, dirty_ids)
         candidates = np.flatnonzero(eligible & ~touched)
         base = int(eligible.sum()) if fault.type == "shift_distribution" else n_rows
@@ -434,11 +447,12 @@ def inject(
 
         entries.append({
             "batch_id": batch_id,
+            "fault_id": f"{batch_id}-F{k:02d}",
             "fault_type": fault.type,
             "column": LIST_SEPARATOR.join(fault.columns),
             "target_rule_ids": LIST_SEPARATOR.join(fault.target_rule_ids),
             "rows_affected": int(wanted),
-            "row_ids": LIST_SEPARATOR.join(sorted(df.loc[rows, ID_COLUMN])),
+            "row_ids": tuple(sorted(df.loc[rows, ID_COLUMN])),  # in memory; on disk in ROW_FAULTS_FILE
             "params": json.dumps({"rate": fault.rate, **fault.params}, sort_keys=True),
             "seed": seed,
         })
@@ -491,9 +505,27 @@ def write_injected(df: pd.DataFrame, batch: Batch, out_root: Path, bronze_root: 
 def write_log(entries: list[dict], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=LOG_COLUMNS)
+        writer = csv.DictWriter(f, fieldnames=LOG_COLUMNS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(entries)
+
+
+def row_fault_lines(entries: list[dict]) -> list[dict]:
+    """Long format of a batch's ground truth: one line per (row, target rule)."""
+    lines = []
+    for e in entries:
+        targets = e["target_rule_ids"].split(LIST_SEPARATOR) if e["target_rule_ids"] else [""]
+        for row_id in e["row_ids"]:
+            for rule_id in targets:
+                lines.append({"batch_id": e["batch_id"], "fault_id": e["fault_id"],
+                              "fault_type": e["fault_type"], "target_rule_id": rule_id,
+                              "row_id": row_id})
+    return lines
+
+
+def write_row_faults(entries: list[dict], batch_id: str, path: Path) -> None:
+    """Replace this batch's lines in the shared long file, keeping the other batches'."""
+    tables.replace_batch(path, ROW_FAULTS, batch_id, row_fault_lines(entries))
 
 
 def run_injection(
@@ -529,6 +561,7 @@ def run_injection(
         corrupted, entries = inject(source, faults, catalogue, config.seed, batch_id, dirty_ids)
         target = write_injected(corrupted, batch, out_root, bronze_root)
         write_log(entries, log_dir / f"{batch_id}.csv")
+        write_row_faults(entries, batch_id, log_dir / ROW_FAULTS_FILE)
         log.info("%s: %s source rows -> %s corrupted rows, written to %s",
                  batch_id, f"{len(source):,}", f"{len(corrupted):,}", target)
         for e in entries:

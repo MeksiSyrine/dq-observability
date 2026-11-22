@@ -4,7 +4,7 @@ export HOST_GID := $(shell id -g)
 RUN := docker compose run --rm --service-ports dq
 
 .DEFAULT_GOAL := help
-.PHONY: help build shell download convert shape profile rules rules-month pipeline inject detect test clean
+.PHONY: help build shell download convert shape profile rules rules-month pipeline inject detect experiments test clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -43,8 +43,14 @@ inject: ## Fault/drift injection (part 3) from config/injection.yml into data/in
 detect: ## Anomaly and drift detection (part 3): rewrites exports/anomalies.csv and alerts.csv
 	$(RUN) python -m anomaly.detect $(ARGS)
 
+experiments: ## Experiments A, C, D, B into results/experiments/ (long: ~1 h); subset via ARGS="A D"
+	$(RUN) python -m experiments.run $(ARGS)
+
 test: ## Run the unit tests
 	$(RUN) pytest -q
 
 clean: ## Remove generated Parquet data and results (keeps raw CSV)
 	rm -rf data/bronze/* results/*.json results/*.csv results/profiling results/rules
+
+verify: ## Check the outputs are consistent and the deliverables are present
+	python3 scripts/verify.py

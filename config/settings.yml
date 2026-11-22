@@ -8,6 +8,7 @@ paths:
   raw_dir: data/raw
   parquet_dir: data/bronze/accidents
   injected_dir: data/injected # corrupted copies of bronze batches (part 3 ground truth)
+  experiments_data_dir: data/experiments # materialised samples for experiment A
   exports_dir: exports
   results_dir: results
 
@@ -45,4 +46,20 @@ anomaly:
   js_distance: {warning: 0.10, critical: 0.20}
   alerts:
     # Lowest severity that opens an alert. Lower ones stay in anomalies.csv only.
-    min_severity: info
+    # info evaluations stay visible in anomalies.csv; an alert needs at least a warning.
+    min_severity: warning
+    # Hysteresis: an alert closes after this many consecutive normal batches, so a condition
+    # hovering around its threshold is one alert, not one per crossing (temperature_f/ks had
+    # 13 episodes with close_after 1).
+    close_after: 3
+    # psi and ks measure the same distribution: one alert condition per column, not two.
+    merge_metrics:
+      - distribution_drift
+    # Written to anomalies.csv for context but never opening an alert. The fixed baseline and
+    # the 12-month window both mix seasons: they flagged temperature_f in ~90% of batches.
+    # The seasonal reference (same month, prior years) is the one that alerts.
+    report_only:
+      - distribution_drift/baseline
+      - distribution_drift/rolling
+      - categorical_drift/baseline
+      - categorical_drift/rolling

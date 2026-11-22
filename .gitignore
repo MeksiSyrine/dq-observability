@@ -27,3 +27,7 @@ derby.log
 .idea/
 .vscode/
 *:Zone.Identifier
+
+# JVM crash dumps (see docs/06, protocol)
+hs_err_pid*.log
+core.*
