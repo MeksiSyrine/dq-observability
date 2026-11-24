@@ -98,8 +98,12 @@ where it stopped rather than restarting.
   1.0 on real data — which is why the fault injector exists.
 - **Physically impossible sentinel values**: −89 °F and 207 °F temperatures, 0.0 and 58.63 inHg
   pressures, a 1087 mph wind speed. 548 records in total, invisible in any single month.
-- **A collection failure in July–August 2020**: volume collapses from 100,471 to 35,229 records
-  while nine weather columns lose their values. Three detectors converge on one incident.
+- **A Source1 outage in July–August 2020**: volume collapses from 100,471 to 35,229 records as
+  Source1 drops from 65,266 to 189. Three detectors converge on one incident; the per-rule score
+  attribution (`make explain`) named the cause — 91% of the score drop is end coordinates, which
+  only Source1 supplies.
+- **The April 2019 "quality improvement" is a weather-enrichment change**: 99% of the score jump
+  is `precipitation_in` and `wind_chill_f` becoming populated, in every source the same month.
 - **Four distinct quality regimes**, each separated by a step change: mean score 0.9691 (2016–2019),
   0.9871, 0.9934, then 0.9981 from late 2022.
 - **Completeness is wildly unstable over time**: `precipitation_in` is 90.0% missing in June 2017

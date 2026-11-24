@@ -78,6 +78,24 @@ ALERTS = {
 }
 
 
+# Written by src/export/explain.py from rule_results (rewritten on every run). One row per
+# (batch, rule) for every batch but the first, ranked within a batch by |contribution_delta|.
+# Floats are written at full precision: rounding them would break sum(contribution_delta) ==
+# change of the global score, which is the point of the table.
+SCORE_CONTRIBUTIONS = {
+    "batch_id": "text",
+    "rule_id": "text",
+    "dimension": "text",
+    "column": "text",                 # rule's target column(s), ";"-joined; empty for expression rules
+    "severity": "text",
+    "conformity_rate_prev": "decimal",
+    "conformity_rate": "decimal",
+    "delta_conformity": "decimal",
+    "contribution_delta": "decimal",  # this rule's part of the global_score change
+    "share_of_change": "decimal",     # contribution_delta / total change; empty if no change
+}
+
+
 def batch_metrics_schema(dimensions: list[str]) -> dict[str, str]:
     """batch_metrics has one score and one records_affected column per catalogue dimension."""
     schema = {

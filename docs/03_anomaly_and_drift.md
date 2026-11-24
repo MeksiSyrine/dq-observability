@@ -206,13 +206,21 @@ Deux exécutions successives de `make detect` produisent des fichiers `anomalies
 identiques à l'octet près.
 
 **Incidents.** Les alertes ouvertes sur un même lot partagent un `incident_id`. Juillet 2020 en est
-l'illustration : le détecteur de volume signale la chute (z = −7,00) et `completeness_drift` signale
-neuf colonnes météo dont le taux d'absence explose le même mois. Ce ne sont pas dix problèmes mais un
-seul — une défaillance de collecte météo — et `INC-2020-07` les regroupe, puis se referme après
-2020-08.
+l'illustration : le détecteur de volume signale la chute (z = −7,00), `completeness_drift` signale
+neuf colonnes météo dont le taux d'absence augmente anormalement, et `distribution_drift` signale
+`end_lat`. `INC-2020-07` regroupe ces onze alertes, puis se referme après 2020-08.
 
-Faire converger trois signaux indépendants sur une cause unique est précisément ce qu'une plateforme
-d'observabilité doit produire : un diagnostic, pas une liste.
+**Le regroupement ne suffit pas à nommer la cause.** L'interprétation initiale — une défaillance de
+collecte météo — était fausse. L'attribution du score par règle (`02`, §5.4) puis une ventilation par
+`Source` montrent qu'il s'agit d'une **panne de Source1** (65 266 enregistrements en juin, 189 en
+juillet), seule source à fournir les coordonnées de fin. Aucun détecteur ne la nomme directement :
+le taux d'absence de `end_lat` varie chaque mois avec le mélange des sources (MAD de 16 points), si
+bien que son passage à 99,5 % d'absence n'obtient qu'un z de 1,68 en fenêtre glissante. Les alertes
+météo sont réelles mais secondaires (environ 3 points de présence perdus dans Source2).
+
+L'incident montre donc à la fois l'intérêt et la limite du regroupement : il dit *quand* et *combien de
+signaux*, l'attribution dit *quoi*. Une plateforme d'observabilité doit produire un diagnostic, pas
+une liste ; ici, c'est la combinaison des deux qui le produit.
 
 ## 8. Injection de fautes : construire la vérité terrain
 
@@ -294,8 +302,8 @@ ouvertes au dernier lot), regroupées en **46 incidents**.
 
 | Événement | Détecteur | Mesure |
 |---|---|---|
-| Interruption de collecte, juillet–août 2020 | `volume` + `completeness_drift` | z = −7,00 ; 9 colonnes météo ; `INC-2020-07` |
-| Changement de régime, avril 2019 | `score_drop` | z = +4,93 ; score 0,9701 → 0,9842, durablement |
+| Panne de Source1, juillet–août 2020 | `volume` + `completeness_drift` + `distribution_drift` | z = −7,00 ; Source1 : 65 266 → 189 ; `INC-2020-07` |
+| Changement de régime, avril 2019 | `score_drop` | z = +4,93 ; score 0,9701 → 0,9842 ; enrichissement météo (`02`, §5.4) |
 | Changement de régime, septembre 2022 | `score_drop` | z = +3,76 ; 5 lots |
 | Pics de volume 2017-08, 2018-10, 2019-10, 2020-10 | `volume` | z de +4,4 à +5,9 |
 | Fin de collecte, février–mars 2023 | `volume` | z = −4,10 ; alerte toujours ouverte |

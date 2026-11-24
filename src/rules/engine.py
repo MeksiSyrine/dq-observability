@@ -496,16 +496,30 @@ def compute_scores(results: DataFrame, catalogue: Catalogue) -> dict:
     batches = {r["batch_id"] for r in rows}
     if len(batches) > 1:
         raise ValueError(f"compute_scores expects one batch, got {sorted(batches)}")
+    dimensions, global_score = score_rates([(r["rule_id"], r["conformity_rate"]) for r in rows], catalogue)
+    return {
+        "batch_id": next(iter(batches)) if batches else None,
+        "dimensions": dimensions,
+        "global_score": global_score,
+    }
 
+
+def score_rates(rates: list[tuple[str, float]], catalogue: Catalogue) -> tuple[dict[str, float], float]:
+    """The scoring arithmetic of compute_scores on plain (rule_id, conformity_rate) pairs.
+
+    Shared with export.explain, which reads rule_results.csv without Spark: the score it
+    attributes must be computed by the same code as the score the pipeline stored, in the same
+    summation order, or an attribution error could hide behind a formula difference.
+    """
     by_id = {r.id: r for r in catalogue.rules}
     weighted: dict[str, float] = {d: 0.0 for d in catalogue.dimensions}
     weights: dict[str, float] = {d: 0.0 for d in catalogue.dimensions}
-    for r in rows:
-        rule = by_id.get(r["rule_id"])
+    for rule_id, rate in rates:
+        rule = by_id.get(rule_id)
         if rule is None:
-            raise ValueError(f"Result for rule {r['rule_id']} which is not in the catalogue")
+            raise ValueError(f"Result for rule {rule_id} which is not in the catalogue")
         w = catalogue.severity_weights[rule.severity]
-        weighted[rule.dimension] += w * r["conformity_rate"]
+        weighted[rule.dimension] += w * rate
         weights[rule.dimension] += w
 
     missing = [d for d, w in weights.items() if w == 0]
@@ -513,9 +527,4 @@ def compute_scores(results: DataFrame, catalogue: Catalogue) -> dict:
         raise ValueError(f"No result for dimension(s) {missing}")
 
     dimensions = {d: weighted[d] / weights[d] for d in catalogue.dimensions}
-    global_score = sum(catalogue.dimensions[d] * s for d, s in dimensions.items())
-    return {
-        "batch_id": next(iter(batches)) if batches else None,
-        "dimensions": dimensions,
-        "global_score": global_score,
-    }
+    return dimensions, sum(catalogue.dimensions[d] * s for d, s in dimensions.items())

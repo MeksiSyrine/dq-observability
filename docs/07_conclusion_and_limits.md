@@ -29,9 +29,9 @@ Tous ces constats sont des sorties de la plateforme, pas des hypothèses de dép
    *Unicité* et *Conformité* valent 1,0 sur les données réelles.
 2. **548 valeurs physiquement impossibles** : −89 °F et 207 °F, 0 et 58,63 inHg, 1087 mph, 140 mi.
    Invisibles dans n'importe quel mois pris isolément, elles n'apparaissent qu'à l'échelle du dataset.
-3. **Une interruption de collecte en juillet–août 2020** : le volume chute de 100 471 à 35 229
-   enregistrements pendant que neuf colonnes météo perdent leurs valeurs. Trois détecteurs
-   convergent sur une cause unique.
+3. **Une panne de Source1 en juillet–août 2020** : le volume chute de 100 471 à 35 229
+   enregistrements, Source1 passant de 65 266 à 189. Trois détecteurs convergent sur l'incident ;
+   c'est l'attribution du score par règle qui en a désigné la cause (`02`, §5.4).
 4. **Quatre régimes de qualité successifs**, séparés par des sauts et non par des pentes : score
    moyen 0,9691 (2016–2019), puis 0,9871, 0,9934, et 0,9981 à partir de fin 2022.
 5. **Une complétude très instable dans le temps** : `precipitation_in` est absente à 90,0 % en juin

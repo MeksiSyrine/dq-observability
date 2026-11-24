@@ -227,6 +227,75 @@ pondération par sévérité**, qui est exactement ce qui empêche ce comporteme
 **mesuré et publié** par dimension sans entrer dans le score. Il répond à l'exigence du sujet
 (« nombre d'enregistrements concernés ») et indique l'étendue réelle d'un défaut, sans dicter la note.
 
+### 5.4 Expliquer une variation du score : attribution par règle
+
+Un score qui baisse sans dire pourquoi n'est pas exploitable. `make explain` produit
+`exports/score_contributions.csv` : pour chaque lot et chaque règle, la part de la variation du score
+global depuis le lot précédent.
+
+**Une décomposition exacte, pas une approximation.** Le score global est **linéaire** en les taux de
+conformité :
+
+```
+score_global = Σ_d W_d × Σ_{r ∈ d} w_r × taux_r / S_d          S_d = Σ_{r ∈ d} w_r
+contribution_r = W_d × w_r × taux_r / S_d
+```
+
+La variation entre deux lots est donc exactement la somme des variations des contributions : pas de
+terme d'interaction, pas d'effet d'ordre. Une méthode de type Shapley, indispensable pour un score non
+linéaire, n'apporterait rien ici. `S_d` porte sur **toutes** les règles de la dimension, y compris
+celles qui n'ont rien évalué (conformité 1,0 par convention), puisque le moteur divise par cette même
+somme ; un lot auquel il manquerait une règle est refusé plutôt qu'expliqué faux.
+
+**Vérification sur les 87 lots** (`tests/test_explain.py`) : pour chacune des 86 transitions, la somme
+des 49 contributions égale la variation du score recalculé en pleine précision à moins de 10⁻¹², et ce
+score, arrondi à 6 décimales, est **identique** à celui que stocke `batch_metrics`. La comparaison ne
+peut pas être faite directement à 10⁻¹² contre `batch_metrics`, qui arrondit le score à 6 décimales :
+l'écart y est borné par ces deux arrondis (10⁻⁶). Le calcul du score est partagé entre le pipeline et
+l'attribution (`rules.engine.score_rates`), pour qu'une différence de formule ne puisse pas masquer une
+erreur d'attribution.
+
+**Les deux événements connus, expliqués :**
+
+| Lot | Variation | Règles dominantes | Part |
+|---|---|---|---|
+| 2020-07 | −0,013267 | `COMP_END_LAT`, `COMP_END_LNG` (présence 65,0 % → 0,5 %) | **91 %** |
+| | | 6 règles de complétude météo (−1,2 à −2,5 points chacune) | 9 % |
+| 2019-04 | +0,014051 | `COMP_PRECIPITATION` (12,9 % → 96,3 %) | 55,6 % |
+| | | `COMP_WIND_CHILL` (32,7 % → 98,2 %) | 43,7 % |
+
+Dans les deux cas, les quatre autres dimensions contribuent pour moins de 0,05 %.
+
+**Ce que l'attribution a révélé.** Une ventilation par `Source` des lots concernés en donne la cause :
+
+- **2020-07 est une panne de Source1**, pas une défaillance météo. Source1 est la seule source qui
+  fournit les coordonnées de fin (100 % de présence, 0 % pour Source2 et Source3) ; elle passe de
+  65 266 enregistrements en juin à 189 en juillet. La même panne explique la chute de volume et 91 % de
+  la baisse du score. Les colonnes météo perdent aussi environ 3 points dans Source2, mais c'est un
+  effet secondaire.
+- **2019-04 est un changement de l'enrichissement météo**, appliqué à toutes les sources le même mois :
+  la présence de `precipitation_in` passe de 12–18 % à 95–97 % dans **chacune** des trois sources,
+  dont les volumes ne bougent presque pas. Les données météo sont donc jointes en aval des sources, et
+  c'est cette jointure qui a changé.
+
+**Conséquence pour l'interprétation du score.** Sur données réelles, le score se comporte comme un
+**indice de complétude**. Les 11 règles critiques (`id`, `start_time`, coordonnées de départ, leur
+format, leur validité, l'unicité de `id`, l'ordre des horodatages) n'échouent dans **aucun** des 87
+lots : leur contribution est constante, donc nulle dans toute variation du score. Les règles majeures
+représentent 0,04 % du mouvement cumulé du score, les règles mineures 99,96 %.
+
+La pondération par sévérité agit bien sur l'amplitude — elle multiplie la contribution d'une règle par
+3 au plus — mais un facteur 3 ne compense pas un écart de volatilité de plusieurs ordres de grandeur :
+une règle qui n'échoue jamais ne contribue à aucune variation, **quel que soit son poids**. C'est une
+propriété de toute moyenne pondérée, et non un défaut de réglage : la variance du score provient des
+termes qui varient. Ainsi, en avril 2019, deux colonnes de sévérité mineure (`precipitation_in`,
+`wind_chill_f`) ont déplacé le score de +0,0141, un peu plus que la panne de Source1, la source la plus
+volumineuse du dataset (56 % des enregistrements), en juillet 2020 (−0,0133) — panne qui n'agit
+d'ailleurs sur le score qu'à travers deux autres règles mineures, `COMP_END_LAT` et `COMP_END_LNG`.
+
+C'est pourquoi le tableau de bord doit présenter l'attribution à côté du score, et pourquoi un suivi
+du volume **par source** serait le complément le plus utile (`03`, §10).
+
 ## 6. Résultats sur données réelles
 
 ### 6.1 Observations communes aux deux lots

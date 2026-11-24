@@ -71,12 +71,78 @@ flowchart LR
 
 - Spark 4 active le mode ANSI par défaut : un `cast` invalide lève alors une erreur. Pour compter les valeurs non conformes, on veut qu'un `cast` invalide retourne `NULL`. Le paramètre `spark.sql.ansi.enabled=false` est fixé dans `src/common/spark.py`.
 
-### 3.7 Docker + WSL2 plutôt qu'une machine virtuelle
+### 3.7 Pourquoi Docker **et** WSL2, et pas l'un sans l'autre
 
-- **Léger** : les conteneurs partagent le noyau de WSL2, sans système invité complet. Plus de mémoire reste disponible pour Spark.
-- **Reproductible** : le `Dockerfile` fige Java, Python et les versions des bibliothèques (`requirements.txt`). Une personne qui clone le dépôt obtient le même environnement avec `make build`.
-- **Pratique** : le code et les données sont montés en volume, donc pas de copie vers une VM. Le conteneur s'exécute avec l'UID de l'utilisateur pour ne pas créer de fichiers appartenant à `root`.
-- Le dépôt reste dans le système de fichiers WSL (pas sous `/mnt/c`) car les accès disque y sont nettement plus rapides.
+La question se pose naturellement : pourquoi deux couches plutôt qu'une ? La réponse tient d'abord à
+une contrainte technique, et non à un choix.
+
+#### Un conteneur Linux exige un noyau Linux
+
+Un conteneur n'est pas une machine virtuelle : c'est un processus ordinaire, isolé par des mécanismes
+du **noyau Linux** (espaces de noms, groupes de contrôle). Il lui faut donc un noyau Linux, que
+Windows ne possède pas. Docker Desktop exécute par conséquent **toujours** les conteneurs dans une
+machine virtuelle Linux ; depuis 2020, cette machine virtuelle *est* WSL2.
+
+```mermaid
+flowchart TB
+    W[Windows] --> L[WSL2 — noyau Linux]
+    L --> D[Moteur Docker]
+    D --> C[Conteneur dq-observability]
+    C -.->|volume monté| F[Dépôt dans le système de fichiers WSL]
+    F -.->|alternative écartée : pont 9p| M["/mnt/c"]
+```
+
+Autrement dit, « Docker seul sous Windows » n'existe pas : même lancé depuis PowerShell, le conteneur
+s'exécute dans WSL2. **WSL2 n'est pas une couche ajoutée, c'est la couche déjà présente.** Le seul
+choix réel porte sur le côté de cette couche depuis lequel on travaille.
+
+#### Le vrai choix : où résident les fichiers
+
+| | Dépôt côté Windows (`C:\…`) | Dépôt côté WSL (`~/…`) |
+|---|---|---|
+| Accès du conteneur aux fichiers | via `/mnt/c`, un pont réseau (protocole 9p) | système de fichiers ext4 natif |
+| Coût | un aller-retour par opération de fichier | aucun |
+
+Le surcoût du pont 9p est **par opération**, pas par octet : il croît donc avec le *nombre* de
+fichiers, pas avec leur taille. Or ce projet est précisément un cas défavorable. La conversion écrit
+**87 partitions**, le pipeline les relit 87 fois, et Spark produit en plus de nombreux fichiers
+temporaires de *shuffle*. Placer le dépôt sous `/mnt/c` aurait pénalisé chacune de ces opérations.
+
+D'où la règle rappelée dans le `README` : travailler dans `~/dq-observability`, jamais sous `/mnt/c`.
+
+#### Trois raisons secondaires
+
+- **L'outillage du projet est Linux.** Le `Makefile` appelle `id -u` et manipule des chemins POSIX ;
+  `scripts/docker-entrypoint.sh` utilise `getent` et `setpriv`. Rien de tout cela ne fonctionne sous
+  PowerShell sans réécriture, alors qu'un correcteur sous Linux ou macOS exécute exactement les mêmes
+  commandes.
+- **Fins de ligne.** Un script enregistré sous Windows avec des fins de ligne CRLF échoue dans un
+  conteneur avec un message obscur (`\r: not found`). Tout garder côté WSL supprime cette classe
+  d'erreurs.
+- **Cohérence de l'environnement de développement** avec celui d'exécution : les commandes tapées
+  sont celles qui tournent.
+
+#### Pourquoi pas une machine virtuelle classique
+
+VirtualBox ou VMware imposeraient un système invité complet, une mémoire allouée statiquement et un
+partage de fichiers passant par un autre pont. WSL2 est une machine virtuelle **gérée** : mémoire
+dynamique, démarrage quasi instantané, intégration directe avec Docker Desktop. Le gain de mémoire
+disponible profite directement à Spark, dont le pic mesuré atteint 6,1 Go lors de la conversion.
+
+#### Pourquoi pas Spark directement sous Windows
+
+Spark sous Windows exige `winutils.exe` et une variable `HADOOP_HOME` correctement positionnée,
+source classique de difficultés, et dépend des versions de Java et de Python installées sur la
+machine. Le `Dockerfile` fige ces versions : c'est ce qui rend `git clone && make build`
+reproductible pour quelqu'un d'autre, ce qu'aucune installation locale ne garantit.
+
+#### Ce que cela apporte au projet
+
+- **Léger** : les conteneurs partagent le noyau de WSL2, sans système invité complet.
+- **Reproductible** : le `Dockerfile` et `requirements.txt` figent Java, Python et les bibliothèques.
+- **Pratique** : code et données sont montés en volume, sans copie vers une machine virtuelle.
+- Le conteneur s'exécute avec l'UID de l'utilisateur hôte (`scripts/docker-entrypoint.sh`), donc les
+  fichiers produits appartiennent à l'utilisateur et non à `root`.
 
 ### 3.8 Image et conteneurs : comment l'environnement est réellement utilisé
 
