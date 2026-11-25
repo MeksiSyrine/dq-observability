@@ -88,6 +88,10 @@ aux extrêmes relevés lors du profilage :
 | `VAL_DISTANCE` | [0 ; 100] | 0 → 441,75 | borne abaissée de 500 à 100 : voir ci-dessous |
 
 `VAL_DISTANCE` était initialement bornée à 500 miles. Comme le maximum observé est 441,75 miles,
+Sur le dataset complet, VAL_DISTANCE détecte 86 enregistrements
+au-delà de 100 miles, là où la borne initiale de 500 n'en détectait aucun. Le nombre
+d'enregistrements concernés par la dimension Validité passe de 548 à 634, soit exactement
+ces 86 enregistrements : la règle contrôle désormais quelque chose.
 **aucune valeur ne pouvait franchir la borne** : la règle ne contrôlait rien. Une borne qu'aucune donnée
 ne peut atteindre est décorative. Elle a été ramenée à 100 miles, un embouteillage de plus de 100 miles
 n'étant pas crédible.
