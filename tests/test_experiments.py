@@ -197,3 +197,54 @@ def test_run_isolated_gives_up_after_the_retry(monkeypatch):
     with pytest.raises(RuntimeError):
         run_isolated({"backend": "duckdb"})
     assert len(calls) == 2
+
+
+# --------------------------------------------------------------------------- D: schema detector
+
+def test_schema_truth_maps_each_fault_to_its_check():
+    from experiments.detection import schema_truth
+
+    faults = [
+        {"batch_id": "2022-09", "fault_type": "drop_column", "column": "visibility_mi"},
+        {"batch_id": "2022-10", "fault_type": "add_column", "column": "ingest_version"},
+        {"batch_id": "2022-11", "fault_type": "retype_column", "column": "distance_mi"},
+        {"batch_id": "2022-06", "fault_type": "corrupt_format", "column": "zipcode"},  # not schema
+    ]
+    assert schema_truth(faults) == {("2022-09", "missing_column", "visibility_mi"),
+                                    ("2022-10", "unexpected_column", "ingest_version"),
+                                    ("2022-11", "type_changed", "distance_mi")}
+
+
+def test_schema_prf_known_counts():
+    from experiments.detection import schema_flags, schema_prf
+
+    truth = {("b1", "missing_column", "a"), ("b2", "type_changed", "x"), ("b3", "type_changed", "y")}
+    rows = [  # one hit per check family, one false alarm, one miss (b3/y)
+        {"batch_id": "b1", "metric": "missing_column", "column": "a", "severity": "critical"},
+        {"batch_id": "b2", "metric": "type_changed", "column": "x", "severity": "critical"},
+        {"batch_id": "b2", "metric": "unexpected_column", "column": "z", "severity": "warning"},
+        {"batch_id": "b3", "metric": "type_changed", "column": "y", "severity": "none"},
+    ]
+    got = {r["check"]: r for r in schema_prf(truth, schema_flags(rows))}
+    assert (got["missing_column"]["tp"], got["missing_column"]["precision"],
+            got["missing_column"]["recall"]) == (1, 1.0, 1.0)
+    assert (got["type_changed"]["tp"], got["type_changed"]["fn"], got["type_changed"]["recall"]) == (1, 1, 0.5)
+    assert (got["unexpected_column"]["fp"], got["unexpected_column"]["precision"],
+            got["unexpected_column"]["recall"]) == (1, 0.0, None)
+    assert (got["all"]["tp"], got["all"]["fp"], got["all"]["fn"]) == (2, 1, 1)
+    assert got["all"]["precision"] == pytest.approx(2 / 3) and got["all"]["recall"] == pytest.approx(2 / 3)
+
+
+def test_schema_prf_nothing_to_find_nothing_found():
+    from experiments.detection import schema_prf
+
+    assert all(r["precision"] is None and r["recall"] is None for r in schema_prf(set(), set()))
+
+
+def test_with_contract_columns_adds_dropped_columns_as_null(spark):
+    from experiments.detection import with_contract_columns
+
+    df = with_contract_columns(spark.createDataFrame([("A-1",)], "id string"))
+    row = df.first().asDict()
+    assert row["id"] == "A-1" and row["visibility_mi"] is None
+    assert dict(df.dtypes)["visibility_mi"] == "string"

@@ -87,8 +87,10 @@ where it stopped rather than restarting.
 | Quality rules | **49** across 5 dimensions, 2 Spark jobs per batch |
 | Global score, full dataset | **0.9858** — completeness 0.9527, validity 1.0000, uniqueness 1.0000 |
 | Micro-batch pipeline | 87 batches in 580.4 s |
-| Detector evaluations | 20,967 over 87 batches → **156 alerts** in 46 incidents |
-| Rules on injected faults (row-level join) | precision = recall = 1.0 on all 9 targeted rules, 0 false positives elsewhere |
+| Detector evaluations | 27,579 over 87 batches → **156 alerts** in 46 incidents |
+| Schema drift, real data | 87/87 batches match the contract (stated, not inferred from silence) |
+| Rules on injected faults (row-level join) | precision = recall = 1.0 on all 11 targeted rules, 0 false positives elsewhere |
+| Schema detector on injected faults | 3/3 detected (dropped, added, retyped column), 0 false alarms on 12 batches |
 | Spark vs DuckDB, full dataset | 77.4 s vs **37.4 s**; same 49 rule counts, exactly |
 | Spark scaling | 1.71× at 4 cores, none beyond (4 physical cores) |
 

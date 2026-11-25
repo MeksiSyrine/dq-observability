@@ -21,6 +21,7 @@ from injection.inject import (
     InjectionError,
     inject,
     load_injection_config,
+    row_fault_lines,
     run_injection,
     write_injected,
 )
@@ -411,7 +412,11 @@ def test_project_config_is_valid(catalogue):
     assert {f.type for f in config.faults} == {
         "null_out", "duplicate_rows", "swap_coordinates", "break_order", "out_of_range",
         "corrupt_format", "drop_fraction", "shift_distribution",
+        "drop_column", "add_column", "retype_column",
     }
+    schema_batches = {f.batch for f in config.faults
+                      if f.type in ("drop_column", "add_column", "retype_column")}
+    assert all(sum(f.batch == b for f in config.faults) == 1 for b in schema_batches)
 
 
 # --------------------------------------------------------------------------- not-clean source
@@ -494,3 +499,125 @@ def test_on_a_dirty_batch_only_target_rules_move(spark, source, catalogue, tmp_p
         for rule_id in filter(None, entry["target_rule_ids"].split(";")):
             expected[rule_id] += entry["rows_affected"]
     assert after == expected
+
+
+# --------------------------------------------------------------------------- schema faults
+# Known counts: the clean fixture has N = 200 rows; BLANKS of them get an empty visibility_mi
+# and distance_mi first, so the faults acting on values touch exactly N - BLANKS rows.
+
+BLANKS = 5
+
+
+@pytest.fixture(scope="module")
+def with_blanks(source) -> pd.DataFrame:
+    df = source.copy()
+    blank_ids = sorted(df["id"])[:BLANKS]
+    df.loc[df["id"].isin(blank_ids), ["visibility_mi", "distance_mi"]] = ""
+    return df
+
+
+def _inject_one(tmp_path, catalogue, source, spec):
+    config = _load(tmp_path, catalogue, [{"batch": BATCH, **spec}])
+    corrupted, log = inject(source, list(config.faults), catalogue, config.seed, BATCH, None)
+    assert len(log) == 1
+    return corrupted, log[0]
+
+
+def test_drop_column(with_blanks, catalogue, tmp_path):
+    corrupted, entry = _inject_one(tmp_path, catalogue, with_blanks,
+                                   {"type": "drop_column", "rate": 1.0, "column": "visibility_mi"})
+    assert "visibility_mi" not in corrupted.columns
+    assert len(corrupted) == N
+    others = [c for c in CONTRACT if c != "visibility_mi"]
+    pd.testing.assert_frame_equal(
+        corrupted[others].sort_values("id").reset_index(drop=True),
+        with_blanks[others].sort_values("id").reset_index(drop=True))
+    # logged: the rows that LOST a value; the 5 blank ones lost nothing
+    assert entry["rows_affected"] == len(_ids(entry)) == N - BLANKS
+    assert entry["target_rule_ids"] == "COMP_VISIBILITY"
+
+
+def test_add_column(source, catalogue, tmp_path):
+    corrupted, entry = _inject_one(tmp_path, catalogue, source, {
+        "type": "add_column", "rate": 1.0, "column": "ingest_version", "value": "v2"})
+    assert list(corrupted.columns) == CONTRACT + ["ingest_version"]
+    assert (corrupted["ingest_version"] == "v2").all()
+    assert _changed_ids(source, corrupted) == set()  # contract columns untouched
+    assert entry["rows_affected"] == N and entry["target_rule_ids"] == ""
+    lines = row_fault_lines([entry])
+    assert len(lines) == N and {ln["target_rule_id"] for ln in lines} == {""}
+
+
+def test_retype_column(with_blanks, catalogue, tmp_path):
+    corrupted, entry = _inject_one(tmp_path, catalogue, with_blanks, {
+        "type": "retype_column", "rate": 1.0, "column": "distance_mi", "value": "unknown"})
+    present = corrupted["distance_mi"] != ""
+    assert (corrupted.loc[present, "distance_mi"] == "unknown").all()
+    assert (~present).sum() == BLANKS  # absent values stay absent: completeness unchanged
+    assert entry["rows_affected"] == len(_ids(entry)) == N - BLANKS
+    assert _changed_ids(with_blanks, corrupted) == _ids(entry)
+    assert entry["target_rule_ids"] == "CONF_DISTANCE"
+
+
+def test_partial_retype_is_a_share_of_present_values(with_blanks, catalogue, tmp_path):
+    _, entry = _inject_one(tmp_path, catalogue, with_blanks, {
+        "type": "retype_column", "rate": 0.5, "column": "distance_mi"})
+    assert entry["rows_affected"] == round(0.5 * (N - BLANKS))
+
+
+@pytest.mark.parametrize("fault, message", [
+    ({"type": "drop_column", "column": "visibility_mi", "rate": 0.5}, "rate must be 1.0"),
+    ({"type": "drop_column", "column": "id", "rate": 1.0}, "identifies rows"),
+    ({"type": "drop_column", "column": "nope", "rate": 1.0}, "unknown column"),
+    ({"type": "add_column", "column": "city", "rate": 1.0}, "already exists"),
+    ({"type": "add_column", "column": "start_year", "rate": 1.0}, "already exists"),
+    ({"type": "add_column", "column": "x", "rate": 0.5}, "rate must be 1.0"),
+    ({"type": "retype_column", "column": "city", "rate": 1.0}, "typed contract column"),
+    ({"type": "retype_column", "column": "distance_mi", "rate": 1.0, "value": "12.5"}, "casts to double"),
+    ({"type": "retype_column", "column": "severity", "rate": 1.0, "value": " 3 "}, "casts to int"),
+    ({"type": "retype_column", "column": "amenity", "rate": 1.0, "value": "YES"}, "casts to boolean"),
+])
+def test_invalid_schema_fault_raises(fault, message, catalogue, tmp_path):
+    with pytest.raises(InjectionError, match=message):
+        _load(tmp_path, catalogue, [{"batch": BATCH, **fault}])
+
+
+def test_schema_fault_must_be_alone_in_its_batch(catalogue, tmp_path):
+    with pytest.raises(InjectionError, match="only fault of its batch"):
+        _load(tmp_path, catalogue, [
+            {"type": "add_column", "batch": BATCH, "rate": 1.0, "column": "x"},
+            {"type": "drop_fraction", "batch": BATCH, "rate": 0.1},
+        ])
+
+
+def test_schema_faults_as_the_rules_see_them(spark, with_blanks, catalogue, tmp_path):
+    """drop_column: the not_null rule fails on exactly the rows that lost a value.
+    retype_column: the castable rule fails on every retyped value, and the range rule on the
+    same column evaluates none of them (unreadable values are not range-checked)."""
+    from pyspark.sql.types import StringType, StructField, StructType
+
+    from rules.engine import evaluate
+
+    schema = StructType([StructField(c, StringType(), True) for c in CONTRACT])
+
+    def results(frame):
+        # a dropped column is read through the contract: NULL on every row
+        frame = frame.reindex(columns=CONTRACT)
+        rows = [[_norm(v) for v in r] for r in frame.itertuples(index=False)]
+        out = evaluate(spark.createDataFrame(rows, schema), catalogue, BATCH).collect()
+        return {r["rule_id"]: (r["evaluated_count"], r["failed_count"]) for r in out}
+
+    before = results(with_blanks)
+    dropped, _ = _inject_one(tmp_path, catalogue, with_blanks,
+                             {"type": "drop_column", "rate": 1.0, "column": "visibility_mi"})
+    after = results(dropped)
+    assert after["COMP_VISIBILITY"][1] - before["COMP_VISIBILITY"][1] == N - BLANKS
+    assert {k for k in after if after[k] != before[k]} == {"COMP_VISIBILITY", "VAL_VISIBILITY"}
+    assert after["VAL_VISIBILITY"] == (0, 0)  # nothing left to range-check, nothing failed
+
+    retyped, _ = _inject_one(tmp_path, catalogue, with_blanks,
+                             {"type": "retype_column", "rate": 1.0, "column": "distance_mi"})
+    after = results(retyped)
+    assert after["CONF_DISTANCE"] == (N - BLANKS, N - BLANKS)
+    assert after["VAL_DISTANCE"] == (0, 0)
+    assert {k for k in after if after[k][1] != before[k][1]} == {"CONF_DISTANCE"}

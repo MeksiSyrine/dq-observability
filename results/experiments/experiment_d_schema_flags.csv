@@ -1,0 +1,4 @@
+machine_id,scope,batch_id,check,column,outcome,severity,score,details
+736525e4ca,injected,2022-09,missing_column,visibility_mi,tp,critical,1.0,absent from the batch's files
+736525e4ca,injected,2022-10,unexpected_column,ingest_version,tp,warning,1.0,not declared in config/schema.yml
+736525e4ca,injected,2022-11,type_changed,distance_mi,tp,critical,1.0,"130,959 of 130,959 present values do not cast to double (threshold 50%)"

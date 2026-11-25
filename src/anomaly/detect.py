@@ -6,7 +6,8 @@ Usage:
 
 Inputs:  exports/batch_metrics.csv, exports/attribute_completeness.csv (pipeline, part 4),
          results/profiling/baseline/baseline.json and columns.csv (profiling, part 1),
-         the bronze layer for the per-batch value distributions (two grouped Spark jobs).
+         the bronze layer for the per-batch value distributions and the schema type check
+         (three grouped Spark jobs), and its Parquet footers for the schema columns (no Spark).
 Outputs: exports/anomalies.csv (one row per evaluation), exports/alerts.csv (one per episode).
 
 Two references, because each is blind where the other sees:
@@ -21,6 +22,9 @@ Two references, because each is blind where the other sees:
 volume and score_drop are rolling only: no fixed reference exists for them (volume grows
 structurally over 2016-2023; profiling computes no quality score).
 
+schema_drift (src/anomaly/schema_drift.py) compares each batch with config/schema.yml: missing,
+unexpected and retyped columns, against the fixed reference "contract".
+
 Every threshold comes from config/settings.yml (`anomaly:`).
 """
 from __future__ import annotations
@@ -30,7 +34,7 @@ import csv
 import json
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +51,8 @@ INSUFFICIENT = "insufficient_history"
 SKIPPED = "skipped_small_batch"
 NO_VALUES = "skipped_no_values"  # the column has no present value in this batch
 ROLLING, BASELINE, SEASONAL = "rolling", "baseline", "seasonal"
+CONTRACT = "contract"  # schema_drift: the batch against config/schema.yml
+SCHEMA_METRICS = ("missing_column", "unexpected_column", "type_changed")
 NULL_KEY = "__NULL__"  # how profiling.build_baseline stores NULL
 OTHER = "__OTHER__"    # categories absent from the baseline
 
@@ -73,9 +79,15 @@ class Settings:
     close_after: int = 1
     # Detectors whose metrics form ONE alert condition (e.g. psi and ks of the same column).
     merge_metrics: frozenset = frozenset()
+    # schema_drift: share of a typed column's present values failing to cast above which the
+    # column counts as retyped, and the fixed severity of each schema metric.
+    schema_type_changed_rate: float = 0.5
+    schema_severity: dict = field(default_factory=lambda: {
+        "missing_column": "critical", "type_changed": "critical", "unexpected_column": "warning"})
 
     @classmethod
     def from_dict(cls, raw: dict) -> "Settings":
+        schema = raw.get("schema_drift", {})
         s = cls(
             min_batch_rows=int(raw["min_batch_rows"]),
             window=int(raw["rolling_window"]),
@@ -91,7 +103,16 @@ class Settings:
             report_only=frozenset(tuple(x.split("/")) for x in raw["alerts"].get("report_only", [])),
             close_after=int(raw["alerts"].get("close_after", 1)),
             merge_metrics=frozenset(raw["alerts"].get("merge_metrics", [])),
+            **({"schema_type_changed_rate": float(schema["type_changed_rate"])}
+               if "type_changed_rate" in schema else {}),
+            **({"schema_severity": dict(schema["severity"])} if "severity" in schema else {}),
         )
+        if not 0 < s.schema_type_changed_rate <= 1:
+            raise ValueError("schema_drift.type_changed_rate must be in (0, 1]")
+        if set(s.schema_severity) != set(SCHEMA_METRICS) \
+                or not set(s.schema_severity.values()) <= set(SEVERITIES[1:]):
+            raise ValueError(f"schema_drift.severity needs exactly {SCHEMA_METRICS}, "
+                             f"each one of {SEVERITIES[1:]}")
         if s.close_after < 1:
             raise ValueError("alerts.close_after must be >= 1")
         for levels in (s.zscore, s.completeness_baseline, s.psi, s.ks, s.js_distance):
@@ -101,7 +122,7 @@ class Settings:
         if s.min_alert_severity not in SEVERITIES[1:]:
             raise ValueError(f"alerts.min_severity must be one of {SEVERITIES[1:]}")
         for pair in s.report_only:
-            if len(pair) != 2 or pair[1] not in (ROLLING, BASELINE, SEASONAL):
+            if len(pair) != 2 or pair[1] not in (ROLLING, BASELINE, SEASONAL, CONTRACT):
                 raise ValueError(f"alerts.report_only entries are 'detector/reference', got {pair}")
         return s
 
@@ -588,6 +609,9 @@ def run_detection(
     numeric_counts: dict | None = None,
     categorical_counts: dict | None = None,
     baseline_frequencies: dict | None = None,
+    schema_columns: dict | None = None,
+    schema_unreadable: dict | None = None,
+    contract: list | None = None,
 ) -> tuple[list[dict], list[dict]]:
     anomalies = detect_volume(batches, s) + detect_score_drop(batches, s)
     anomalies += detect_completeness(batches, missing, baseline_missing, s)
@@ -595,6 +619,11 @@ def run_detection(
         anomalies += detect_distribution(batches, numeric_counts, s)
     if categorical_counts:
         anomalies += detect_categorical(batches, categorical_counts, baseline_frequencies or {}, s)
+    if schema_columns is not None:
+        from anomaly.schema_drift import detect_schema  # imports this module: no top-level import
+
+        anomalies += detect_schema([b.batch_id for b in batches], schema_columns, schema_unreadable,
+                                   contract, s)
     anomalies.sort(key=lambda r: (r["batch_id"], r["detector"], r["metric"], r["reference"], r["column"]))
     return anomalies, build_alerts(anomalies, s)
 
@@ -620,22 +649,36 @@ def main() -> None:
     log.info("%d batches, %d skipped (< %d rows)", len(batches),
              len(batches) - len(_eligible(batches, s)), s.min_batch_rows)
 
-    numeric_counts = categorical_counts = baseline_freq = None
+    from anomaly.schema_drift import count_unreadable, observe_columns, summary_line
+    from common.schema import load_contract
+
+    contract = list(load_contract())
+    # Footers only: no data read, no Spark. Runs even with --skip-distribution.
+    schema_columns = observe_columns(args.input)
+    log.info("Schema: footers of %d batches read", len(schema_columns))
+
+    numeric_counts = categorical_counts = baseline_freq = schema_unreadable = None
     if not args.skip_distribution:
         from common.spark import get_spark
 
+        spark = get_spark("anomaly")
         baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
         edges = {c: unique_edges(e) for c, e in baseline["numeric_deciles"].items() if unique_edges(e)}
         baseline_freq = baseline["categorical_frequencies"]
         numeric_counts, categorical_counts = compute_profiles(
-            get_spark("anomaly"), args.input, edges, sorted(baseline_freq))
+            spark, args.input, edges, sorted(baseline_freq))
+        schema_unreadable = count_unreadable(spark, args.input, contract)
+    else:
+        log.warning("--skip-distribution: schema type_changed is not evaluated (needs the Spark pass)")
 
     anomalies, alerts = run_detection(batches, missing, baseline_missing, s,
-                                      numeric_counts, categorical_counts, baseline_freq)
+                                      numeric_counts, categorical_counts, baseline_freq,
+                                      schema_columns, schema_unreadable, contract)
     tables.write_table(args.exports / "anomalies.csv", tables.ANOMALIES, anomalies)
     tables.write_table(args.exports / "alerts.csv", tables.ALERTS, alerts)
 
     print(summary(anomalies, alerts))
+    print(summary_line([r for r in anomalies if r["detector"] == "schema_drift"], contract))
 
 
 def summary(anomalies: list[dict], alerts: list[dict]) -> str:

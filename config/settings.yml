@@ -63,3 +63,15 @@ anomaly:
       - distribution_drift/rolling
       - categorical_drift/baseline
       - categorical_drift/rolling
+  # Schema drift (src/anomaly/schema_drift.py): each batch against config/schema.yml.
+  schema_drift:
+    # A typed column whose present values fail to cast to the contract type at MORE than this
+    # rate has changed type. Below it, unreadable values are a conformity defect, counted row by
+    # row by the CONF_* rules. 0.5 = "most values are no longer of the declared type": far from
+    # both a scattered defect (real data: 0 unreadable values; injected corrupt_format: 1 %)
+    # and a full retype (100 %).
+    type_changed_rate: 0.5
+    severity:
+      missing_column: critical     # every downstream consumer of the column breaks
+      type_changed: critical       # the column exists but no longer means what it did
+      unexpected_column: warning   # nothing breaks; the contract is out of date

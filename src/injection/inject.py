@@ -61,7 +61,7 @@ from common.config import CONFIG_DIR, path_from_settings
 from common.schema import load_contract
 from common.spark import get_spark
 from export import tables
-from pipeline.run_batches import HIVE_NULL, Batch, list_batches, read_batch
+from pipeline.run_batches import HIVE_NULL, PARTITION_COLUMNS, Batch, list_batches, read_batch
 from rules.engine import Catalogue, Rule, failing_row_ids, load_catalogue
 
 log = logging.getLogger("injection")
@@ -82,7 +82,15 @@ LIST_SEPARATOR = ";"
 FAULT_TYPES = frozenset({
     "null_out", "duplicate_rows", "swap_coordinates", "break_order",
     "out_of_range", "corrupt_format", "drop_fraction", "shift_distribution",
+    "drop_column", "add_column", "retype_column",
 })
+# Faults that change the batch's schema, aimed at the schema_drift detector. They act on a
+# whole column, hence on every row: each must be the ONLY fault of its batch, or the "one
+# fault per row" guarantee of the ground truth would break.
+SCHEMA_FAULTS = frozenset({"drop_column", "add_column", "retype_column"})
+# Spark's string -> boolean cast accepts these (case-insensitive); anything else is unreadable.
+_SPARK_BOOLEANS = frozenset({"t", "true", "y", "yes", "1", "f", "false", "n", "no", "0"})
+_INTEGER = re.compile(r"^\s*[+-]?\d+\s*$")
 # Faults that rewrite a value of `column`: never allowed on the id, which identifies the rows.
 COLUMN_FAULTS = frozenset({"null_out", "out_of_range", "corrupt_format", "shift_distribution"})
 # Faults meant to be caught by a quality rule. They only touch rows that pass every row-level
@@ -147,7 +155,26 @@ def _default_targets(ftype: str, columns: tuple[str, ...], catalogue: Catalogue)
                 and _references(r.params["expression"], end)]
     if ftype == "corrupt_format":
         return _rules(catalogue, {"castable", "regex"}, columns)
-    return []  # drop_fraction, shift_distribution: caught by detectors, not by rules
+    if ftype == "drop_column":
+        # a dropped column is, for the rules, a column missing on every row
+        return _rules(catalogue, {"not_null"}, columns)
+    if ftype == "retype_column":
+        return _rules(catalogue, {"castable"}, columns)
+    # drop_fraction, shift_distribution, add_column: caught by detectors, not by rules
+    return []
+
+
+def _casts(value: str, ctype: str) -> bool:
+    """Would Spark (ANSI off) cast this string to `ctype` without returning NULL?"""
+    if ctype == "double":
+        return bool(_NUMBER.match(value))
+    if ctype == "int":
+        return bool(_INTEGER.match(value))
+    if ctype == "timestamp":
+        return not pd.isna(_as_timestamp(pd.Series([value])).iloc[0])
+    if ctype == "boolean":
+        return value.strip().lower() in _SPARK_BOOLEANS
+    return True  # string
 
 
 def _parse_fault(raw: dict, catalogue: Catalogue, known: set[str]) -> Fault:
@@ -162,7 +189,7 @@ def _parse_fault(raw: dict, catalogue: Catalogue, known: set[str]) -> Fault:
         raise InjectionError(f"{ftype} on {batch}: 'rate' must be in (0, 1], got {rate!r}")
 
     params = {k: v for k, v in raw.items() if k not in ("type", "batch", "rate", "target_rule_ids")}
-    if ftype in COLUMN_FAULTS:
+    if ftype in COLUMN_FAULTS or ftype in SCHEMA_FAULTS:
         if "column" not in params:
             raise InjectionError(f"{ftype} on {batch}: 'column' is required")
         columns = (params["column"],)
@@ -178,9 +205,15 @@ def _parse_fault(raw: dict, catalogue: Catalogue, known: set[str]) -> Fault:
     else:
         columns = ()
 
-    unknown = [c for c in columns if c not in known]
-    if unknown:
-        raise InjectionError(f"{ftype} on {batch}: unknown column(s) {unknown}")
+    if ftype == "add_column":
+        # the point is a column the contract does NOT declare
+        if columns[0] in known or columns[0] in PARTITION_COLUMNS:
+            raise InjectionError(f"add_column on {batch}: {columns[0]!r} already exists; "
+                                 "an added column must be outside the contract")
+    else:
+        unknown = [c for c in columns if c not in known]
+        if unknown:
+            raise InjectionError(f"{ftype} on {batch}: unknown column(s) {unknown}")
     if ID_COLUMN in columns:
         raise InjectionError(f"{ftype}: the '{ID_COLUMN}' column identifies rows in the "
                              "ground truth and cannot be corrupted")
@@ -222,6 +255,22 @@ def _parse_fault(raw: dict, catalogue: Catalogue, known: set[str]) -> Fault:
     elif ftype == "shift_distribution":
         if not params.get("offset"):
             raise InjectionError("shift_distribution: a non-zero 'offset' is required")
+    elif ftype in ("drop_column", "add_column"):
+        # a column exists in a file or it does not: there is no partial drop or add
+        if rate != 1:
+            raise InjectionError(f"{ftype} on {batch}: rate must be 1.0, got {rate}")
+        if ftype == "add_column":
+            params["value"] = str(params.get("value", "added"))
+    elif ftype == "retype_column":
+        ctype = {c.name: c.type for c in load_contract()}.get(columns[0])
+        if ctype in (None, "string"):
+            raise InjectionError(f"retype_column on {columns[0]}: needs a typed contract column "
+                                 f"(int, double, timestamp, boolean), got {ctype!r}")
+        params["value"] = str(params.get("value", "unknown"))
+        params["contract_type"] = ctype
+        if _casts(params["value"], ctype):
+            raise InjectionError(f"retype_column value {params['value']!r} casts to {ctype}: "
+                                 "it would not change the column's type")
 
     return Fault(ftype, batch, float(rate), columns, tuple(r.id for r in targets), params)
 
@@ -238,6 +287,11 @@ def load_injection_config(
     faults = tuple(_parse_fault(f, catalogue, known) for f in raw.get("faults") or [])
     if not faults:
         raise InjectionError("No fault declared")
+    for batch in {f.batch for f in faults if f.type in SCHEMA_FAULTS}:
+        in_batch = [f.type for f in faults if f.batch == batch]
+        if len(in_batch) > 1:
+            raise InjectionError(f"{batch}: a schema fault touches every row, so it must be the "
+                                 f"only fault of its batch; found {in_batch}")
     return InjectionConfig(seed=seed, faults=faults)
 
 
@@ -347,6 +401,12 @@ def _eligible(
     if t == "break_order":
         start, end = (_as_timestamp(df[c]) for c in fault.columns)
         return clean & (start.notna() & end.notna() & (end >= start)).to_numpy()
+    if t in ("drop_column", "retype_column"):
+        # the rows that have a value to lose or to retype: a row already missing the value is
+        # not changed by either fault, so it is not part of the ground truth
+        return _present(df[fault.columns[0]])
+    if t == "add_column":
+        return np.ones(n, dtype=bool)
     raise InjectionError(f"Unhandled fault type {t}")  # pragma: no cover
 
 
@@ -383,6 +443,9 @@ def _apply(fault: Fault, df: pd.DataFrame, rows: np.ndarray, catalogue: Catalogu
         col = fault.columns[0]
         shifted = _as_double(df.loc[rows, col]) + float(p["offset"])
         df.loc[rows, col] = [_fmt(v) for v in shifted]
+    elif t == "retype_column":
+        df.loc[rows, fault.columns[0]] = p["value"]
+    # drop_column, add_column change the columns, not the rows: applied by inject() at the end
 
 
 def _check_ids(df: pd.DataFrame) -> None:
@@ -426,7 +489,9 @@ def inject(
     for k, fault in enumerate(faults, start=1):
         eligible = _eligible(fault, df, catalogue, dirty_ids)
         candidates = np.flatnonzero(eligible & ~touched)
-        base = int(eligible.sum()) if fault.type == "shift_distribution" else n_rows
+        # rate is a share of the eligible values for faults acting on a column's values
+        per_value = ("shift_distribution", "drop_column", "retype_column")
+        base = int(eligible.sum()) if fault.type in per_value else n_rows
         wanted = int(round(fault.rate * base))
         if wanted > len(candidates):
             raise InjectionError(
@@ -461,6 +526,11 @@ def inject(
     for rows, copies in duplicated:
         parts += [df.loc[rows]] * copies
     corrupted = pd.concat(parts, ignore_index=True)
+    for fault in faults:
+        if fault.type == "drop_column":
+            corrupted = corrupted.drop(columns=[fault.columns[0]])
+        elif fault.type == "add_column":
+            corrupted[fault.columns[0]] = fault.params["value"]
     return corrupted, entries
 
 

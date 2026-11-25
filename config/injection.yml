@@ -7,6 +7,7 @@
 # Common keys:
 #   type     null_out | duplicate_rows | swap_coordinates | break_order | out_of_range
 #            | corrupt_format | drop_fraction | shift_distribution
+#            | drop_column | add_column | retype_column   (schema faults: alone in their batch)
 #   batch    YYYY-MM
 #   rate     share of the batch's rows to corrupt, in (0, 1]
 #   target_rule_ids  optional; by default derived from config/rules.yml (see each type)
@@ -42,3 +43,15 @@ faults:
   # distribution, not the missing values). +15 °F stays within VAL_TEMPERATURE except for the
   # rare readings above 120 °F, so rules should barely move: only the drift detector should fire.
   - {type: shift_distribution, batch: 2022-08, rate: 1.0, column: temperature_f, offset: 15}
+
+  # --- 2022-09 to 2022-11: schema drift, one fault per batch ---------------------------------
+  # A schema fault acts on a whole column, hence on every row: each is alone in its batch.
+  # Logged rows: those that lost a value (drop), were retyped (retype), or gained one (add).
+  # drop_column: the column disappears from the file. The rules see it 100 % missing
+  # (COMP_VISIBILITY); schema_drift reports missing_column.
+  - {type: drop_column,   batch: 2022-09, rate: 1.0, column: visibility_mi}
+  # add_column: a column outside the contract. No rule reads it; schema_drift: unexpected_column.
+  - {type: add_column,    batch: 2022-10, rate: 1.0, column: ingest_version, value: "v2"}
+  # retype_column: every present value becomes text. CONF_DISTANCE fails on each row;
+  # VAL_DISTANCE skips unreadable values; schema_drift reports type_changed.
+  - {type: retype_column, batch: 2022-11, rate: 1.0, column: distance_mi, value: "unknown"}

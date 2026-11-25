@@ -11,6 +11,7 @@ qu'aucune méthode unique ne les couvre — la section 3 le démontre sur les do
 | Changements importants dans la distribution des variables | `distribution_drift` (numérique), `categorical_drift` (catégoriel) | PSI + KS ; distance de Jensen-Shannon |
 | Valeurs numériques anormales | règles de validité (partie 2) + `completeness_drift` | bornes physiques ; dérive du taux d'absence |
 | Changements inattendus au cours du temps | `score_drop`, `completeness_drift` | z-score robuste sur le score et sur les taux d'absence |
+| Changements de structure des données | `schema_drift` | colonnes du lot et taux de conversion comparés au contrat `config/schema.yml` (§5 bis) |
 
 ## 2. Le z-score robuste
 
@@ -125,6 +126,66 @@ des volumes allant du simple au quadruple.
 Les valeurs absentes et vides sont exclues de ce calcul : leur évolution est déjà mesurée par
 `completeness_drift`, et les compter deux fois reproduirait l'erreur corrigée en partie 2.
 
+## 5 bis. Dérive de schéma : le lot contre le contrat
+
+Les détecteurs précédents supposent que le lot a la forme attendue. `schema_drift`
+(`src/anomaly/schema_drift.py`) le vérifie : chaque lot est comparé au contrat de données
+`config/schema.yml`, référence fixe notée `contract`. Trois contrôles :
+
+| Contrôle | Question | Sévérité |
+|---|---|---|
+| `missing_column` | Une colonne du contrat est-elle absente des fichiers du lot ? | critique |
+| `type_changed` | Une colonne typée a-t-elle cessé d'être convertible vers son type ? | critique |
+| `unexpected_column` | Le lot contient-il une colonne que le contrat ne déclare pas ? | avertissement |
+
+Une colonne absente ou retypée casse tous les traitements qui l'utilisent ; une colonne en trop ne
+casse rien, elle signale seulement un contrat à mettre à jour. D'où les deux niveaux.
+
+**Les colonnes sont lues dans les fichiers du lot, pas dans le dataset.** Spark, en lisant l'ensemble
+des partitions, fusionne leurs schémas : une colonne supprimée d'un seul mois y apparaîtrait remplie
+de `NULL`, impossible à distinguer d'une colonne présente mais vide. Or ce sont deux défauts
+différents — le second est un défaut de complétude, déjà mesuré par `completeness_drift`. Le
+détecteur lit donc les métadonnées (*footers*) des fichiers Parquet de chaque partition, sans lire
+une seule donnée et sans Spark.
+
+**Le type est lu dans les valeurs, pas dans le format de stockage.** La couche bronze stocke toutes
+les colonnes en `string` (décision n° 1 de `CLAUDE.md`) : le type Parquet ne change jamais. Un
+changement de type à la source se manifeste par des valeurs qui cessent de se convertir. Le seuil
+(`type_changed_rate`, 50 %) sépare deux défauts de nature différente :
+
+- **sous le seuil**, quelques valeurs illisibles : un défaut de **conformité**, compté valeur par
+  valeur par les règles `CONF_*` ;
+- **au-dessus**, la majorité des valeurs n'a plus le type déclaré : c'est la **colonne** qui a
+  changé.
+
+Sur les données réelles, le taux maximal observé est 0 ; la faute `corrupt_format` de l'injection en
+produit environ 1 % ; un changement de type complet, 100 %. Le seuil de 50 % est loin des deux
+situations, ce qui le rend insensible à sa valeur exacte.
+
+**Un lot sain est déclaré sain.** Chaque contrôle est écrit dans `anomalies.csv` même quand il
+passe (`severity = none`) : 46 contrôles de présence, 29 contrôles de type (une colonne `string` ne
+peut pas cesser d'être une chaîne) et un contrôle de colonne inattendue par lot. `make detect` conclut
+par une ligne explicite :
+
+```
+schema_drift: 87/87 batches match the contract (46 columns; 0 missing, 0 unexpected, 0 retyped)
+```
+
+Sur ce jeu de données, **les 87 lots sont conformes** : ils proviennent tous du même fichier CSV,
+converti en une fois, et partagent donc le même schéma. Ce résultat est attendu, et il est écrit
+plutôt que déduit de l'absence d'alerte — un silence peut aussi signifier qu'un contrôle n'a pas
+tourné. Pour la même raison, si l'étape Spark est sautée (`--skip-distribution`), la sortie dit
+`type check NOT run` au lieu d'afficher un lot sain.
+
+**Une colonne inattendue doit pouvoir se refermer.** Défaut trouvé par les tests : une colonne en
+trop n'était évaluée que dans les lots où elle apparaissait ; son alerte, privée de lots normaux,
+restait ouverte indéfiniment après sa disparition. Une colonne vue une fois hors contrat est donc
+réévaluée dans chaque lot suivant (saine quand elle a disparu), et l'hystérésis la referme
+normalement.
+
+Contrairement aux détecteurs statistiques, tous les lots sont évalués, y compris les petits : une
+colonne absente d'un lot de 7 lignes est tout aussi absente.
+
 ## 6. Seuils et niveaux d'alerte
 
 Tous les seuils sont dans `config/settings.yml`.
@@ -135,6 +196,7 @@ Tous les seuils sont dans `config/settings.yml`.
 | `distribution_drift` | PSI | > 0,10 | > 0,25 |
 | `distribution_drift` | KS (sur déciles) | > 0,10 | > 0,20 |
 | `categorical_drift` | distance JS (base 2) | > 0,10 | > 0,20 |
+| `schema_drift` | colonne inattendue / absente ou taux d'illisibles > 50 % | colonne inattendue | colonne absente ou retypée |
 
 Les bandes du PSI (0,1 et 0,25) sont la convention du domaine, issue du *credit scoring*.
 L'expérience D les confronte à la vérité terrain de l'injection (`06_experiments.md`, section 5) :
@@ -246,9 +308,21 @@ Chaque type vise une règle précise, pour que l'expérience D puisse rapporter 
 | `corrupt_format` | écrit du texte dans une colonne numérique | `CONF_*` |
 | `drop_fraction` | supprime une part des enregistrements | détecteur `volume` |
 | `shift_distribution` | décale une colonne numérique | `distribution_drift` |
+| `drop_column` | supprime une colonne du fichier | `schema_drift` (`missing_column`) ; `COMP_*` de la colonne |
+| `add_column` | ajoute une colonne hors contrat | `schema_drift` (`unexpected_column`) |
+| `retype_column` | remplace les valeurs d'une colonne typée par du texte | `schema_drift` (`type_changed`) ; `CONF_*` de la colonne |
 
-Les deux dernières ne déclenchent **aucune règle** — vérifié sur 2022-08, où un décalage de +15 °F ne
-fait bouger aucun compteur de règle. C'est voulu : elles valident les détecteurs, pas les règles.
+`drop_fraction` et `shift_distribution` ne déclenchent **aucune règle** — vérifié sur 2022-08, où un
+décalage de +15 °F ne fait bouger aucun compteur de règle. C'est voulu : elles valident les
+détecteurs, pas les règles.
+
+Les trois fautes de schéma agissent sur une colonne entière, donc sur toutes les lignes : chacune est
+**seule dans son lot** (2022-09, 2022-10, 2022-11), faute de quoi la garantie « une faute par
+enregistrement » tomberait. Elles sont journalisées comme les autres dans `row_faults.csv`, avec pour
+lignes celles qui ont **perdu** une valeur (`drop_column`), dont la valeur a été **retypée**
+(`retype_column`) ou qui ont **reçu** la nouvelle colonne (`add_column`). Pour les règles, une
+colonne supprimée est absente sur chaque ligne : l'expérience D la lit à travers le contrat, et
+`COMP_VISIBILITY` doit signaler exactement les lignes qui avaient une valeur.
 
 ### 8.3 Un piège méthodologique découvert sur les données réelles
 
@@ -286,8 +360,12 @@ n'est pas un échantillon représentatif des enregistrements réels, dont un qua
 
 ## 9. Résultats sur les données réelles
 
-20 967 évaluations sur 87 lots, 2 écartés pour volume insuffisant ; **156 alertes** (25 encore
-ouvertes au dernier lot), regroupées en **46 incidents**.
+27 579 évaluations sur 87 lots (2 écartés pour volume insuffisant par les détecteurs statistiques) ;
+**156 alertes** (25 encore ouvertes au dernier lot), regroupées en **46 incidents**.
+
+L'ajout de `schema_drift` apporte 6 612 évaluations, toutes saines, et **ne change aucune alerte** :
+`alerts.csv` est identique à l'octet près avant et après, et les 20 967 évaluations des autres
+détecteurs sont inchangées.
 
 | Détecteur | Évaluations | Composition | Alertes | dont critiques | Référence qui alerte |
 |---|---|---|---|---|---|
@@ -296,7 +374,8 @@ ouvertes au dernier lot), regroupées en **46 incidents**.
 | `completeness_drift` | 8 004 | 46 colonnes × 87 lots × 2 références | **64** | 53 | glissante (55), fixe (9) |
 | `distribution_drift` | 6 786 | 13 colonnes × 87 lots × 2 métriques × 3 références | **60** | 30 | saisonnière |
 | `categorical_drift` | 6 003 | 23 colonnes × 87 lots × 3 références | **24** | 11 | saisonnière |
-| **Total** | **20 967** | | **156** | **95** | |
+| `schema_drift` | 6 612 | 87 lots × (46 présences + 29 types + 1 colonne inattendue) | **0** | 0 | contrat |
+| **Total** | **27 579** | | **156** | **95** | |
 
 ### Anomalies réelles identifiées
 
@@ -344,5 +423,14 @@ low-confidence evidence ») et l'évaluation correspondante porte `confidence = 
    bruit. Une référence saisonnière pour le volume, ou un contrôle de complétude par source
    (`Source`), serait la piste à explorer.
 6. **Le banc d'essai porte sur des enregistrements sains** (section 8.3).
-7. **Aucune détection de dérive de schéma sur données réelles** : les 87 lots proviennent du même
-   fichier Parquet et partagent donc le même schéma. Le contrôle n'est démontrable que par injection.
+7. **Aucune dérive de schéma sur données réelles** : les 87 lots proviennent du même fichier CSV
+   et partagent le même schéma. Le contrôle n'est démontrable que par injection (expérience D :
+   3 fautes sur 3 détectées, aucune fausse alerte sur 12 lots).
+8. **Un changement de type masque les défauts de validité de la colonne.** Une valeur illisible
+   n'est pas contrôlée par sa règle de plage (décision n° 5). Sur 2022-11, `VAL_DISTANCE` signalait
+   3 distances physiquement impossibles ; après changement de type, ces 3 signalements
+   **disparaissent**. Le comportement est cohérent, mais un changement de schéma peut faire baisser
+   un compteur d'erreurs : c'est `schema_drift` qui rend la situation visible.
+9. **Le contrôle de colonnes lit les fichiers du lot.** Il suppose une partition par lot, comme dans
+   le bronze ; une source qui livrerait un lot réparti sur plusieurs schémas serait vue comme
+   l'union de leurs colonnes.

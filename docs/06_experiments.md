@@ -172,7 +172,7 @@ Une comparaison de **compteurs** (« la règle signale 1 443 lignes, on en a inj
 pas *quelles* lignes sont signalées : une règle qui manquerait 100 fautes et signalerait 100 lignes
 saines obtiendrait le même compteur. La jointure par `id` l'interdit.
 
-### 4.2 Règles : les 9 règles visées
+### 4.2 Règles : les 11 règles visées
 
 Lot 2022-06 (129 264 enregistrements, 7 fautes, 10 343 enregistrements modifiés, un seul défaut par
 enregistrement ; deux fautes visent chacune deux règles, d'où 12 929 couples (règle, enregistrement)).
@@ -189,6 +189,17 @@ enregistrement ; deux fautes visent chacune deux règles, d'où 12 929 couples (
 | `CONF_ZIPCODE` | `corrupt_format` | 1 293 | 150 | 1 293 | 0 | 0 | 1,000 | 1,000 | 1,000 | **0,896** |
 | `CONF_TEMPERATURE` | `corrupt_format` | 1 293 | 0 | 1 293 | 0 | 0 | 1,000 | 1,000 | 1,000 | 1,000 |
 
+Les fautes de schéma (section 4.7) visent aussi une règle chacune, dans leur propre lot :
+
+| Lot | Règle | Faute | Vérité | Déjà signalés avant | VP | FP | FN | Précision | Rappel | F1 | Précision « naïve » |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 2022-09 | `COMP_VISIBILITY` | `drop_column` | 135 628 | 3 388 | 135 628 | 0 | 0 | 1,000 | 1,000 | 1,000 | **0,976** |
+| 2022-11 | `CONF_DISTANCE` | `retype_column` | 130 959 | 0 | 130 959 | 0 | 0 | 1,000 | 1,000 | 1,000 | 1,000 |
+
+Sur 2022-09, 3 388 enregistrements n'avaient déjà pas de visibilité : la suppression de la colonne ne
+leur fait rien perdre. La vérité ne contient donc que les 135 628 qui avaient une valeur, et la
+règle les retrouve exactement.
+
 La colonne « précision naïve » compare tous les signalements du lot corrompu à la vérité, sans
 retirer les défauts préexistants. Sur `CONF_ZIPCODE`, elle tombe à 0,896 : les 150 codes postaux déjà
 mal formés dans les données réelles seraient comptés comme des erreurs de la règle. C'est exactement
@@ -196,8 +207,8 @@ la confusion que la soustraction évite.
 
 ### 4.3 Règles non visées : aucun faux positif
 
-Sur les **138 combinaisons (règle, lot) non visées** — 40 règles sur 2022-06, et les 49 règles sur
-2022-07 et 2022-08 — **aucun nouvel enregistrement n'est signalé**. Quelques vérifications que cela
+Sur les **283 combinaisons (règle, lot) non visées** — 49 règles × 6 lots corrompus, moins les 11
+combinaisons visées — **aucun nouvel enregistrement n'est signalé**. Quelques vérifications que cela
 implique :
 
 - `corrupt_format` écrit « N/A » dans `temperature_f` : `CONF_TEMPERATURE` le voit, mais ni la règle
@@ -259,11 +270,51 @@ Hors injection, sur les 87 lots réels (`exports/anomalies.csv`, toutes référe
 | `completeness_drift` | 7 268 | 443 | 6,1 % | 64 |
 | `distribution_drift` | 6 006 | 2 534 | 42,2 % | 60 |
 | `categorical_drift` | 5 313 | 1 121 | 21,1 % | 24 |
-| **Total** | **18 733** | **4 115** | **22,0 %** | **156** |
+| `schema_drift` | 6 612 | 0 | 0,0 % | 0 |
+| **Total** | **25 345** | **4 115** | **16,2 %** | **156** |
 
 Le taux élevé de `distribution_drift` vient surtout des références fixe et glissante, qui mélangent les
 saisons et ne lèvent pas d'alerte (`03`, §3.3). Le passage de 4 115 évaluations anormales à 156 alertes
 est détaillé politique par politique dans `03`, §7.
+
+### 4.7 Détecteur de schéma : trois fautes, trois détections
+
+Les trois fautes de schéma (`03`, §8.2) sont chacune seules dans leur lot. Le détecteur
+`schema_drift` est exécuté sur la copie corrompue **et** sur l'original propre des **six** lots
+injectés, pas seulement des trois lots de schéma. Son unité est le triplet (lot, contrôle, colonne) ;
+ses signalements sont joints à la vérité à ce niveau.
+
+| Lot | Faute | Contrôle attendu | Signalé | Sévérité | Mesure |
+|---|---|---|---|---|---|
+| 2022-09 | `drop_column` `visibility_mi` | `missing_column` | **oui** | critique | colonne absente des fichiers du lot |
+| 2022-10 | `add_column` `ingest_version` | `unexpected_column` | **oui** | avertissement | colonne hors contrat |
+| 2022-11 | `retype_column` `distance_mi` | `type_changed` | **oui** | critique | 130 959 valeurs sur 130 959 illisibles |
+
+| Périmètre | Vérité | Signalés | VP | FP | FN | Précision | Rappel |
+|---|---|---|---|---|---|---|---|
+| 6 lots corrompus | 3 | 3 | 3 | 0 | 0 | 1,000 | 1,000 |
+| 6 lots propres | 0 | 0 | 0 | 0 | 0 | — | — |
+
+Trois points méritent d'être soulignés :
+
+- **Aucune fausse alerte sur le lot 2022-06**, qui contient pourtant 1 293 températures remplacées
+  par « N/A » (`corrupt_format`, environ 1 % des valeurs présentes). La règle `CONF_TEMPERATURE` les
+  compte une par une ; le détecteur de schéma n'y voit pas un changement de type, parce que le taux
+  reste très loin du seuil de 50 %. Les deux niveaux de lecture — la valeur et la colonne — sont
+  séparés comme prévu.
+- **Une colonne supprimée est vue deux fois, et c'est voulu** : comme une colonne absente par
+  `schema_drift`, et comme 135 628 valeurs manquantes par `COMP_VISIBILITY` (section 4.2). Le
+  premier dit que la structure a changé, le second combien d'enregistrements en souffrent.
+- **Un changement de type fait disparaître des défauts réels** : sur 2022-11, les 3 distances
+  physiquement impossibles que signalait `VAL_DISTANCE` ne sont plus contrôlées une fois illisibles
+  (`03`, §10, point 8). Sans détecteur de schéma, le compteur de cette règle aurait simplement
+  baissé.
+
+Comme pour les règles, ces scores parfaits sont attendus : chaque faute est franche (100 % des
+valeurs) et isolée dans son lot. L'expérience établit que le détecteur voit les trois types de
+changement et ne réagit à aucun des défauts de valeurs injectés ailleurs ; elle ne mesure pas sa
+sensibilité à un changement de type partiel, que le seuil de 50 % rendrait invisible en dessous de
+la moitié des valeurs.
 
 ## 5. Expérience B — Spark contre DuckDB
 
@@ -365,7 +416,8 @@ Spark, puisque son coût fixe y est payé 87 fois.
 |---|---|
 | Le coût fixe de Spark est-il visible ? | Oui : débit ×2,6 de 10 % à 100 % des données ; coût marginal ÷4 |
 | Combien de cœurs utiliser ? | 4 (cœurs physiques) : accélération 1,71 ; 8 cœurs = même temps, +1,7 Go |
-| Les règles voient-elles les fautes injectées ? | Toutes, exactement : P = R = F1 = 1 sur 9 règles, 0 faux positif sur 138 combinaisons non visées |
+| Les règles voient-elles les fautes injectées ? | Toutes, exactement : P = R = F1 = 1 sur 11 règles, 0 faux positif sur 283 combinaisons non visées |
+| Le détecteur de schéma voit-il les changements de structure ? | 3 sur 3 (P = R = 1), aucune fausse alerte sur 12 lots ; 0 écart sur les 87 lots réels |
 | Les détecteurs voient-ils les fautes injectées ? | Dérive de température : oui, largement. Perte de 40 % du volume : **non** |
 | Spark ou DuckDB ? | DuckDB 2 à 6 fois plus rapide ; la mémoire dépend de l'algorithme d'unicité, pas du moteur |
 | Les mesures sont-elles fiables ? | Jusqu'à 19 % d'écart au sein d'une session, 58 % entre sessions sur ce portable : seuls les écarts > 20 % sont interprétés |

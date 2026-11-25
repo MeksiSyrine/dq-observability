@@ -15,6 +15,12 @@ what a naive count comparison would conclude.
 
 Detector-only faults (drop_fraction, shift_distribution) cannot be caught by a rule: they are
 scored by the detector they were designed for, on the clean and on the corrupted batch.
+
+Schema faults (drop_column, add_column, retype_column) are column-level: the unit of the
+schema detector is a (batch, check, column) triple, e.g. (2022-09, missing_column,
+visibility_mi). Its flags are joined with the truth at that level, on the corrupted copy AND
+the clean original of EVERY injected batch, not only the schema ones: the 1 % corrupt_format of
+2022-06 must not read as a retyped column, and a clean batch must raise nothing.
 """
 from __future__ import annotations
 
@@ -124,6 +130,93 @@ def detector_rows(mid, spark, faults, injected_root: Path, settings) -> list[dic
     return rows
 
 
+# fault type -> the schema check it is designed to trip
+SCHEMA_CHECK = {"drop_column": "missing_column", "add_column": "unexpected_column",
+                "retype_column": "type_changed"}
+
+
+def schema_truth(faults: list[dict]) -> set[tuple[str, str, str]]:
+    """(batch_id, check, column) of every injected schema fault."""
+    return {(f["batch_id"], SCHEMA_CHECK[f["fault_type"]], f["column"])
+            for f in faults if f["fault_type"] in SCHEMA_CHECK}
+
+
+def schema_flags(rows: list[dict]) -> set[tuple[str, str, str]]:
+    """(batch_id, check, column) of every schema evaluation that would open an alert."""
+    return {(r["batch_id"], r["metric"], r["column"]) for r in rows if r["severity"] != "none"}
+
+
+def schema_prf(truth: set, flagged: set) -> list[dict]:
+    """Precision / recall / F1 per check and overall. A check with no truth and no flag has
+    neither precision nor recall (None), which is not the same as 1.0."""
+    rows = []
+    for check in (*SCHEMA_CHECK.values(), "all"):
+        t = {x for x in truth if check in ("all", x[1])}
+        f = {x for x in flagged if check in ("all", x[1])}
+        tp, fp, fn = len(t & f), len(f - t), len(t - f)
+        p = tp / (tp + fp) if tp + fp else None
+        r = tp / (tp + fn) if tp + fn else None
+        rows.append({"check": check, "truth": len(t), "flagged": len(f), "tp": tp, "fp": fp, "fn": fn,
+                     "precision": p, "recall": r,
+                     "f1": 2 * p * r / (p + r) if p is not None and r is not None and p + r else None})
+    return rows
+
+
+def schema_rows(mid, spark, faults, injected_root: Path, settings) -> tuple[list[dict], list[dict]]:
+    """Schema detector on the corrupted copy and the clean original of every injected batch."""
+    from anomaly.schema_drift import count_unreadable, detect_schema, observe_columns
+    from common.schema import load_contract
+
+    contract = list(load_contract())
+    bronze = path_from_settings("parquet_dir")
+    batch_ids = sorted({f["batch_id"] for f in faults})
+    truth = schema_truth(faults)
+
+    clean_columns = observe_columns(bronze)
+    clean_unreadable = count_unreadable(spark, bronze, contract, batch_ids)
+    evaluated = {"clean": detect_schema(batch_ids, clean_columns, clean_unreadable, contract, settings),
+                 "injected": []}
+    for bid in batch_ids:
+        root = injected_root / bid
+        evaluated["injected"] += detect_schema(
+            [bid], observe_columns(root), count_unreadable(spark, root, contract), contract, settings)
+
+    summary, detail = [], []
+    for scope, rows in evaluated.items():
+        flagged = schema_flags(rows)
+        scope_truth = truth if scope == "injected" else set()  # a clean batch has no schema fault
+        for r in schema_prf(scope_truth, flagged):
+            summary.append({"machine_id": mid, "scope": scope, "batches": len(batch_ids), **r})
+        for bid, check, column in sorted(scope_truth | flagged):
+            key = (bid, check, column)
+            row = next(r for r in rows if (r["batch_id"], r["metric"], r["column"]) == key) \
+                if key in flagged else None
+            detail.append({"machine_id": mid, "scope": scope, "batch_id": bid, "check": check,
+                           "column": column,
+                           "outcome": "tp" if key in flagged and key in scope_truth
+                           else "fp" if key in flagged else "fn",
+                           "severity": row["severity"] if row else "none",
+                           "score": row["score"] if row else None,
+                           "details": row["details"] if row else ""})
+    return summary, detail
+
+
+def with_contract_columns(df):
+    """Add every contract column the frame lacks, as NULL strings.
+
+    How the rules must see a dropped column: missing on every row. Without it, the rule engine
+    fails on the first rule that names the column, instead of measuring it.
+    """
+    from pyspark.sql import functions as F
+
+    from common.schema import load_contract
+
+    missing = [c.name for c in load_contract() if c.name not in df.columns]
+    for c in missing:
+        df = df.withColumn(c, F.lit(None).cast("string"))
+    return df
+
+
 def _detector_row(mid, fault, detector, metric, reference, column, result) -> dict:
     clean, injected = result["clean"], result["injected"]
     return {
@@ -157,7 +250,8 @@ def experiment_d(mid: str) -> None:
     for bid in sorted({f["batch_id"] for f in faults}):
         log.info("D %s: flags on the clean and the corrupted batch...", bid)
         flagged_source = failing_rows_by_rule(read_batch(spark, bronze, available[bid]), catalogue)
-        flagged_injected = failing_rows_by_rule(spark.read.parquet(str(injected_root / bid)), catalogue)
+        flagged_injected = failing_rows_by_rule(
+            with_contract_columns(spark.read.parquet(str(injected_root / bid))), catalogue)
         batch_faults = [f for f in faults if f["batch_id"] == bid]
         rule_results += rule_rows(mid, bid, catalogue, flagged_source, flagged_injected,
                                   truth.get(bid, {}), batch_faults)
@@ -166,3 +260,9 @@ def experiment_d(mid: str) -> None:
     detector_faults = [f for f in faults if f["fault_type"] in ("drop_fraction", "shift_distribution")]
     write_results("experiment_d_detectors",
                   detector_rows(mid, spark, detector_faults, injected_root, Settings.load()))
+
+    log.info("D schema: schema_drift on the clean and corrupted copies of %d batches...",
+             len({f["batch_id"] for f in faults}))
+    summary, detail = schema_rows(mid, spark, faults, injected_root, Settings.load())
+    write_results("experiment_d_schema", summary)
+    write_results("experiment_d_schema_flags", detail)

@@ -47,9 +47,10 @@ ATTRIBUTE_COMPLETENESS = {
 # so the dashboard can plot a detector's score over time and show why a batch was not scored.
 ANOMALIES = {
     "batch_id": "text",
-    "detector": "text",     # volume | score_drop | completeness_drift | distribution_drift | categorical_drift
+    "detector": "text",     # volume | score_drop | completeness_drift | distribution_drift | categorical_drift | schema_drift
     "metric": "text",       # row_count | global_score | missing_rate | psi | ks | js_distance
-    "reference": "text",    # rolling | baseline | seasonal  (added: detectors report every reference)
+                            # | missing_column | unexpected_column | type_changed (schema_drift)
+    "reference": "text",    # rolling | baseline | seasonal | contract  (added: detectors report every reference)
     "column": "text",       # source column, empty for batch-level metrics (added)
     "observed": "decimal",
     "expected": "decimal",  # rolling median / baseline value; empty for divergences
