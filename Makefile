@@ -43,8 +43,9 @@ inject: ## Fault/drift injection (part 3) from config/injection.yml into data/in
 detect: ## Anomaly and drift detection (part 3): rewrites exports/anomalies.csv and alerts.csv
 	$(RUN) python -m anomaly.detect $(ARGS)
 
-notify: ## Push critical open alerts to ALERT_WEBHOOK_URL (dry run without it); ARGS="--since 2022-01 --force"
-	$(RUN) python -m anomaly.notify $(ARGS)
+TRANSPORT ?= dryrun
+notify: ## Notify critical open incidents: TRANSPORT=dryrun|webhook|email (default dryrun); ARGS="--since 2022-01 --force"
+	$(RUN) python -m anomaly.notify --transport $(TRANSPORT) $(ARGS)
 
 explain: ## Attribute each batch's global_score change to rules: exports/score_contributions.csv
 	$(RUN) python -m export.explain $(ARGS)

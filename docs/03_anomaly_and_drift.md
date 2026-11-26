@@ -286,36 +286,80 @@ une liste ; ici, c'est la combinaison des deux qui le produit.
 
 ### 7.1 Notification des alertes (`make notify`)
 
-`src/anomaly/notify.py` lit `exports/alerts.csv` et pousse les alertes vers un webhook. Le tableau
-de bord sert à *consulter* ; une notification *interrompt* quelqu'un : la sélection est donc
+`src/anomaly/notify.py` lit `exports/alerts.csv` et diffuse les incidents critiques ouverts par un
+**transport** au choix : `make notify TRANSPORT=dryrun|webhook|email` (`dryrun` par défaut). Le
+tableau de bord sert à *consulter* ; une notification *interrompt* quelqu'un : la sélection est donc
 volontairement plus stricte que celle des alertes.
 
 - **Seules les alertes `critical` encore ouvertes (`still_open`) sont envoyées.** Une alerte refermée
   relève de l'historique, consultable dans le tableau de bord ; un `warning` signifie « à regarder »,
   pas « à traiter » (même logique que `min_severity` ci-dessus). Le niveau est réglé dans
-  `config/settings.yml` (`notify.severity`). Sur les données réelles : **21 notifications sur
-  156 alertes**.
+  `config/settings.yml` (`notify.severity`).
+- **L'unité de notification est l'incident, pas l'alerte.** Les alertes ouvertes sur un même lot
+  partagent un `incident_id` (une cause commune, section 7) : elles sont envoyées ensemble. Sur les
+  données réelles : **21 alertes critiques ouvertes sur 156, regroupées en 12 incidents**.
+- **La forme du message dépend du canal.** `webhook` : un POST JSON par incident (champ `text`
+  lisible, format des webhooks entrants de type Slack/Mattermost, et les alertes complètes sous
+  `incident`) — un canal de discussion se lit message par message. `email` : **un seul digest par
+  exécution**, sujet `[DQ] N incident(s) critique(s) ouvert(s) - <dernier lot>`, un bloc par
+  incident, `exports/alerts.csv` joint s'il fait moins de 1 Mo — douze courriels pour une même
+  exécution seraient du bruit dans une boîte de réception.
+- **Le digest est rédigé pour être lu, pas pour être complet.** Courriel `multipart/alternative` :
+  une partie HTML et une partie texte, construites à partir du même modèle, donc incapables de se
+  contredire. La partie texte fait référence (tests, enregistrement de simulation). Le contenu
+  est en français, mais les noms de colonnes, de détecteurs et de métriques restent des
+  identifiants et ne sont pas traduits. L'ordre est **le plus récent d'abord**, parce qu'on agit sur ce qui vient de
+  casser ; dans un incident, les alertes sont triées par colonne. Structure : une ligne d'en-tête
+  (`12 incidents critiques ouverts · 21 alertes · données jusqu'au lot 2023-03`), un tableau de
+  synthèse d'une ligne par incident, puis un bloc par incident. Chaque information n'apparaît
+  qu'une fois : l'intervalle de lots une fois par incident, le détecteur une fois par alerte, « ouvert »
+  une seule fois dans l'en-tête. Chaque alerte commence par la **colonne**, ce qu'on cherche en premier :
+  `precipitation_in · completeness_drift vs baseline · 85 lots`, suivie des valeurs observée et de
+  référence et du score, à l'ouverture et au dernier lot (lus dans `exports/anomalies.csv`).
+  **Règle : la sévérité d'un incident est toujours justifiée par au moins une ligne de son bloc.**
+  Une alerte prend la pire sévérité atteinte pendant son épisode, qui peut se situer entre
+  l'ouverture et le dernier lot : `INC-2022-09` est critique alors que ses deux lots extrêmes ne
+  sont qu'en avertissement. Une troisième ligne, marquée `pire`, montre alors ce lot. Il est choisi
+  comme dans `build_alerts` : le premier lot de l'épisode qui atteint le niveau maximal. Sur les données
+  réelles : 8 lignes `pire`, aucun incident non justifié. Si `anomalies.csv` manque ou est plus
+  ancien que `alerts.csv`, la règle ne peut pas être tenue : un avertissement est journalisé, sans
+  bloquer l'envoi.
+  Le score est nommé selon ce qu'il est : `z` pour la référence glissante, `écart` pour la
+  référence fixe, PSI, KS ou JS pour les divergences. Les appeler tous « z-score » serait faux.
+- **Un HTML qui survit aux clients de messagerie.** Styles en ligne uniquement (les blocs `<style>`
+  et les feuilles externes sont supprimés par de nombreux clients), mise en page en tableaux, sans
+  flexbox, grille, image, police ni lien externes ; 680 px de large au plus ; police à chasse fixe pour
+  les nombres afin d'aligner les colonnes. La sévérité est une pastille dont le fond **et** le texte
+  sont fixés explicitement, pour rester lisible si le client inverse les couleurs en mode sombre.
+  Le pied de page n'annonce la pièce jointe que si elle est réellement jointe.
+- **Transports interchangeables.** Chaque transport est une fonction `send(subject, body, payload)
+  -> bool`, enregistrée dans le dictionnaire `TRANSPORTS` ; les tests y substituent un faux, sans
+  aucun appel réseau. Bibliothèque standard uniquement (`urllib`, `smtplib`, `email.message`) :
+  aucune dépendance ajoutée. SMTP : port 465 → `SMTP_SSL` ; tout autre port (587 par défaut) →
+  `SMTP` puis `STARTTLS` obligatoire, pour que le mot de passe ne circule jamais en clair. Délai de
+  connexion de 15 s (`notify.smtp_timeout_seconds`), 10 s par POST (`notify.timeout_seconds`).
+- **Configuration par l'environnement uniquement** (`.env`, jamais versionné) : `ALERT_WEBHOOK_URL`
+  pour le webhook ; `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `ALERT_EMAIL_FROM`,
+  `ALERT_EMAIL_TO` pour le courriel. Si la configuration du transport choisi est incomplète,
+  l'exécution **bascule en simulation** de ce transport, le signale dans les journaux et dans la
+  ligne de résumé (`FALLBACK: …`), et ne plante pas. L'URL et le mot de passe n'apparaissent jamais
+  dans les journaux ni dans les fichiers produits.
+- **Simulation par défaut, hors ligne.** `dryrun` écrit dans `results/notifications/dryrun.jsonl`
+  ce que *chaque* transport aurait envoyé (champ `transport`) : la démonstration montre la forme
+  réelle des messages sans réseau. Une simulation n'écrit rien dans `sent.csv`, sinon un envoi réel
+  ultérieur sauterait ces incidents.
 - **Pas de doublon d'une exécution à l'autre.** Chaque tentative est consignée dans
-  `results/notifications/sent.csv` (`sent` ou `failed`, code HTTP, erreur). Une alerte n'est plus
-  envoyée dès qu'une tentative a réussi ; `alert_id` est stable (lot d'ouverture, détecteur,
-  métrique, référence, colonne), donc relancer `make detect` puis `make notify` n'envoie que les
-  nouvelles conditions. Le journal est réécrit après *chaque* envoi : une exécution interrompue ne
-  renvoie pas ce qui est déjà parti. `--force` renvoie tout ; `--since AAAA-MM` limite aux alertes
-  ouvertes à partir de ce lot.
-- **Un échec HTTP n'interrompt pas l'exécution.** Il est journalisé, consigné `failed`, et l'alerte
-  suivante est traitée ; l'alerte sera retentée à l'exécution suivante. Le code de sortie vaut 1
-  s'il y a eu au moins un échec, pour qu'un ordonnanceur le voie. Le délai par requête est borné
-  (`notify.timeout_seconds`) : un point de terminaison mort coûte au plus ce délai par alerte.
-- **Mode simulation par défaut.** Sans `ALERT_WEBHOOK_URL` (dans `.env`, jamais versionné : l'URL
-  d'un webhook contient en général son propre jeton), rien ne quitte la machine : les messages sont
-  écrits dans `results/notifications/dryrun.jsonl` et le nombre d'envois est affiché. La
-  démonstration fonctionne donc hors ligne. Une simulation n'écrit rien dans `sent.csv`, sinon un
-  envoi réel ultérieur sauterait ces alertes. L'URL n'apparaît jamais dans les journaux.
-- **Format.** Un POST JSON avec un champ `text` lisible (format des webhooks entrants de type
-  Slack/Mattermost) : sévérité, lot d'ouverture et dernier lot, détecteur et référence, colonne,
-  métrique, puis les valeurs observée, attendue et le score à l'ouverture et au dernier lot, lues
-  dans `exports/anomalies.csv`. L'alerte complète est jointe sous `alert` pour un consommateur
-  automatique. Bibliothèque standard (`urllib`) : aucune dépendance ajoutée.
+  `results/notifications/sent.csv`, une ligne par (incident, transport), avec son statut (`sent` ou
+  `failed`). La clé de déduplication est `(incident_id, batch_id, transport)` : changer de transport
+  renvoie une fois, le même transport ne renvoie jamais. Le journal est réécrit après *chaque*
+  message : une exécution interrompue ne renvoie pas ce qui est déjà parti. `--force` contourne la
+  déduplication ; `--since AAAA-MM` limite aux incidents ouverts à partir de ce lot.
+- **Un échec d'envoi n'interrompt pas l'exécution.** Un transport ne lève jamais d'exception : il
+  journalise l'erreur et renvoie `False`. L'incident est consigné `failed` et sera retenté à
+  l'exécution suivante. Le code de sortie reste 0 : une panne du serveur de courriel ne doit pas
+  faire échouer la chaîne de traitement ; l'échec est visible dans le résumé et dans `sent.csv`.
+
+La notification suppose que le dernier lot traité est le plus récent. En déploiement incrémental, still_open signifie « ouverte à l'instant présent ». Sur un rejeu historique, comme ici, elle signifie « ouverte à la fin du rejeu » — le mécanisme est identique, seule la référence temporelle change. C'est la raison pour laquelle --since existe : il permet de restreindre la notification à une fenêtre récente.
 
 ## 8. Injection de fautes : construire la vérité terrain
 

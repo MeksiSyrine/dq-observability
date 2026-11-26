@@ -70,7 +70,7 @@ make rules                # part 2 — rules over the whole dataset
 make pipeline             # part 4 — the 87 monthly batches, writes exports/
 make inject               # part 3 — inject known faults, writes the ground truth
 make detect               # part 3 — anomalies and alerts
-make notify               # part 3 — push critical open alerts to ALERT_WEBHOOK_URL (dry run without it)
+make notify               # part 3 — critical open incidents; TRANSPORT=dryrun (default) | webhook | email
 make experiments          # experiments A–D
 ```
 
