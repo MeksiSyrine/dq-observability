@@ -1,0 +1,52 @@
+# Kafka for the streaming proof of concept (docs/09_streaming_poc.md). Kept out of
+# docker-compose.yml: the batch pipeline never needs it and runs with Kafka stopped.
+#
+# Always used MERGED with the main file, so both belong to the same compose project and the
+# dq service reaches the broker as kafka:9092 on the project network:
+#   docker compose -f docker-compose.yml -f docker-compose.kafka.yml up -d kafka kafka-init
+# (the Makefile's stream-* targets do this).
+#
+# Single broker in KRaft mode (no ZooKeeper), internal listener only: nothing is published on
+# the host. No volume: `make stream-down` removes the container and the topic with it, so the
+# demo restarts from an empty log.
+services:
+  kafka:
+    image: apache/kafka:4.4.0
+    hostname: kafka
+    environment:
+      # Setting any KAFKA_* variable replaces the image's default config: everything is explicit.
+      CLUSTER_ID: dq-observability-poc-0
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      # One broker: every internal topic has a single replica.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # The topic is created explicitly by kafka-init, with one partition. A typo in a topic
+      # name must fail, not silently create a second topic.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_NUM_PARTITIONS: 1
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 15s
+      retries: 30
+      start_period: 10s
+
+  # One-shot: creates the topic once the broker is healthy, then exits 0.
+  kafka-init:
+    image: apache/kafka:4.4.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/opt/kafka/bin/kafka-topics.sh"]
+    command: ["--bootstrap-server", "kafka:9092", "--create", "--if-not-exists",
+              "--topic", "accidents.raw", "--partitions", "1", "--replication-factor", "1"]
+    restart: "no"

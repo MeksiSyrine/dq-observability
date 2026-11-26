@@ -76,6 +76,19 @@ anomaly:
       type_changed: critical       # the column exists but no longer means what it did
       unexpected_column: warning   # nothing breaks; the contract is out of date
 
+# Streaming proof of concept (src/streaming/, docs/09). Kafka runs from docker-compose.kafka.yml.
+streaming:
+  bootstrap_servers: kafka:9092
+  topic: accidents.raw
+  # The month replayed through Kafka: 35,229 rows, and the Source1 outage (docs/03, 7) — a
+  # month whose score is far from the norm, not a trivially clean one.
+  default_batch: "2020-07"
+  # Kafka records per micro-batch. Small enough that 2020-07 is split into several micro-batches:
+  # a single micro-batch would make batch and stream identical by construction, proving nothing.
+  max_offsets_per_trigger: 5000
+  # Demo consumer (make stream-consume): stop after this long without a new micro-batch.
+  idle_timeout_seconds: 60
+
 # Notifications (src/anomaly/notify.py). Endpoints and credentials are secrets: they live in
 # .env (ALERT_WEBHOOK_URL, SMTP_*, ALERT_EMAIL_*), never here.
 notify:

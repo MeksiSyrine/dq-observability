@@ -78,6 +78,15 @@ make experiments          # experiments A–D
 `make pipeline ARGS="--from 2017-01 --to 2017-12"` limits the range, and the pipeline resumes
 where it stopped rather than restarting.
 
+Streaming proof of concept (docs/09). It needs Kafka; the batch pipeline above does not:
+
+```bash
+make stream-verify        # batch vs Kafka stream on 2020-07: same rows, same score (starts Kafka)
+make stream-produce       # publish a month to accidents.raw; ARGS="--rate 500 --limit 5000"
+make stream-consume       # score the topic micro-batch by micro-batch; ARGS="--max-batches 5"
+make stream-down          # remove Kafka and the checkpoints: the demo starts again from scratch
+```
+
 ## Results
 
 | | |
@@ -128,6 +137,7 @@ src/
   anomaly/    part 3 — detectors, alerts, incidents
   injection/  fault and drift injection (ground truth)
   export/     tables consumed by Power BI
+  streaming/  proof of concept — the same rule engine fed by Kafka (docs/09)
 tests/      unit tests, each with a known-defect fixture
 docs/       French documentation, one file per part of the brief
 exports/    tables for the dashboard (git-ignored)

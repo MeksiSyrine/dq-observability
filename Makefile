@@ -3,11 +3,20 @@ export HOST_GID := $(shell id -g)
 
 RUN := docker compose run --rm --service-ports dq
 
+# Streaming PoC (docs/09): the Kafka file is merged with the main one, so the broker and the dq
+# container share the project network. The main targets above never load it.
+KAFKA := docker compose -f docker-compose.yml -f docker-compose.kafka.yml
+KRUN := $(KAFKA) run --rm dq
+# While Kafka runs, plain `docker compose run` (main file only) would warn about "orphan"
+# containers of the same project on every target. They are not orphans: silence the warning.
+export COMPOSE_IGNORE_ORPHANS := 1
+
 .DEFAULT_GOAL := help
-.PHONY: help build shell download convert shape profile rules rules-month pipeline inject detect notify experiments explain test clean
+.PHONY: help build shell download convert shape profile rules rules-month pipeline inject detect notify experiments explain test clean \
+	stream-up stream-produce stream-consume stream-verify stream-down
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-15s %s\n", $$1, $$2}'
 
 build: ## Build the Docker image
 	docker compose build
@@ -52,6 +61,23 @@ explain: ## Attribute each batch's global_score change to rules: exports/score_c
 
 experiments: ## Experiments A, C, D, B into results/experiments/ (long: ~1 h); subset via ARGS="A D"
 	$(RUN) python -m experiments.run $(ARGS)
+
+stream-up: ## Start Kafka (KRaft, one broker) and create the topic accidents.raw
+	$(KAFKA) up -d kafka kafka-init
+	$(KAFKA) wait kafka-init
+
+stream-produce: ## Publish a bronze month to accidents.raw; ARGS="--batch 2020-07 --rate 500 --limit 5000"
+	$(KRUN) python -m streaming.produce $(ARGS)
+
+stream-consume: ## Score accidents.raw micro-batch by micro-batch; ARGS="--max-batches 5"
+	$(KRUN) python -m streaming.consume $(ARGS)
+
+stream-verify: stream-up ## THE PROOF: batch vs Kafka stream on 2020-07, same score; exits 1 on any mismatch
+	$(KRUN) python -m streaming.verify $(ARGS)
+
+stream-down: ## Remove the Kafka containers (topic included) and the streaming checkpoints
+	$(KAFKA) rm --stop --force --volumes kafka kafka-init
+	rm -rf results/streaming/_checkpoint
 
 test: ## Run the unit tests
 	$(RUN) pytest -q

@@ -51,6 +51,7 @@ src/rules/      part 2
 src/anomaly/    part 3
 src/injection/  fault & drift injection (ground truth for the experiments)
 src/export/     tables consumed by Power BI
+src/streaming/  Kafka proof of concept: produce, consume (foreachBatch -> rules.engine), verify
 data/           raw/ bronze/ silver/ gold/ — NEVER committed (git-ignored)
 results/        profiling output, experiment results
 exports/        tables for Power BI
@@ -112,5 +113,6 @@ Run `make test` before every commit. Never commit with failing tests.
 | 4. Micro-batch pipeline | done |
 | 5. Power BI dashboard | not started |
 | Experiments | A, B, C, D done (`make experiments`, ~1 h); results in docs/06 |
+| Streaming PoC | `make stream-verify`: batch == Kafka stream on 2020-07; docs/09. Kafka connector baked into the image — never `--packages` |
 
 Day-by-day plan and cut line: `TODO.md`.
