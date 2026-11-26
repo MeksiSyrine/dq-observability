@@ -75,3 +75,10 @@ anomaly:
       missing_column: critical     # every downstream consumer of the column breaks
       type_changed: critical       # the column exists but no longer means what it did
       unexpected_column: warning   # nothing breaks; the contract is out of date
+
+# Webhook notifications (src/anomaly/notify.py). The URL is a secret: ALERT_WEBHOOK_URL in .env.
+notify:
+  # Only alerts of this severity that are still open are pushed; the rest stay on the dashboard.
+  severity: critical
+  # Per request. A slow or dead endpoint costs at most this per alert, then the run moves on.
+  timeout_seconds: 10

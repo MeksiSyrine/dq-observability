@@ -1,7 +1,5 @@
 # 00 — Architecture et choix techniques
 
-> Ce document est mis à jour au fil du projet. Chaque choix est présenté avec sa justification et les alternatives écartées.
-
 ## 1. Objectif
 
 Concevoir une plateforme de **Big Data Observability** qui surveille la qualité du dataset *US Accidents (2016–2023)* :

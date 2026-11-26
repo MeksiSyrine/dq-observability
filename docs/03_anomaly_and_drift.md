@@ -284,6 +284,39 @@ L'incident montre donc à la fois l'intérêt et la limite du regroupement : il 
 signaux*, l'attribution dit *quoi*. Une plateforme d'observabilité doit produire un diagnostic, pas
 une liste ; ici, c'est la combinaison des deux qui le produit.
 
+### 7.1 Notification des alertes (`make notify`)
+
+`src/anomaly/notify.py` lit `exports/alerts.csv` et pousse les alertes vers un webhook. Le tableau
+de bord sert à *consulter* ; une notification *interrompt* quelqu'un : la sélection est donc
+volontairement plus stricte que celle des alertes.
+
+- **Seules les alertes `critical` encore ouvertes (`still_open`) sont envoyées.** Une alerte refermée
+  relève de l'historique, consultable dans le tableau de bord ; un `warning` signifie « à regarder »,
+  pas « à traiter » (même logique que `min_severity` ci-dessus). Le niveau est réglé dans
+  `config/settings.yml` (`notify.severity`). Sur les données réelles : **21 notifications sur
+  156 alertes**.
+- **Pas de doublon d'une exécution à l'autre.** Chaque tentative est consignée dans
+  `results/notifications/sent.csv` (`sent` ou `failed`, code HTTP, erreur). Une alerte n'est plus
+  envoyée dès qu'une tentative a réussi ; `alert_id` est stable (lot d'ouverture, détecteur,
+  métrique, référence, colonne), donc relancer `make detect` puis `make notify` n'envoie que les
+  nouvelles conditions. Le journal est réécrit après *chaque* envoi : une exécution interrompue ne
+  renvoie pas ce qui est déjà parti. `--force` renvoie tout ; `--since AAAA-MM` limite aux alertes
+  ouvertes à partir de ce lot.
+- **Un échec HTTP n'interrompt pas l'exécution.** Il est journalisé, consigné `failed`, et l'alerte
+  suivante est traitée ; l'alerte sera retentée à l'exécution suivante. Le code de sortie vaut 1
+  s'il y a eu au moins un échec, pour qu'un ordonnanceur le voie. Le délai par requête est borné
+  (`notify.timeout_seconds`) : un point de terminaison mort coûte au plus ce délai par alerte.
+- **Mode simulation par défaut.** Sans `ALERT_WEBHOOK_URL` (dans `.env`, jamais versionné : l'URL
+  d'un webhook contient en général son propre jeton), rien ne quitte la machine : les messages sont
+  écrits dans `results/notifications/dryrun.jsonl` et le nombre d'envois est affiché. La
+  démonstration fonctionne donc hors ligne. Une simulation n'écrit rien dans `sent.csv`, sinon un
+  envoi réel ultérieur sauterait ces alertes. L'URL n'apparaît jamais dans les journaux.
+- **Format.** Un POST JSON avec un champ `text` lisible (format des webhooks entrants de type
+  Slack/Mattermost) : sévérité, lot d'ouverture et dernier lot, détecteur et référence, colonne,
+  métrique, puis les valeurs observée, attendue et le score à l'ouverture et au dernier lot, lues
+  dans `exports/anomalies.csv`. L'alerte complète est jointe sous `alert` pour un consommateur
+  automatique. Bibliothèque standard (`urllib`) : aucune dépendance ajoutée.
+
 ## 8. Injection de fautes : construire la vérité terrain
 
 ### 8.1 Pourquoi c'est indispensable

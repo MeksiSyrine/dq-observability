@@ -4,7 +4,7 @@ export HOST_GID := $(shell id -g)
 RUN := docker compose run --rm --service-ports dq
 
 .DEFAULT_GOAL := help
-.PHONY: help build shell download convert shape profile rules rules-month pipeline inject detect experiments explain test clean
+.PHONY: help build shell download convert shape profile rules rules-month pipeline inject detect notify experiments explain test clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-12s %s\n", $$1, $$2}'
@@ -42,6 +42,9 @@ inject: ## Fault/drift injection (part 3) from config/injection.yml into data/in
 
 detect: ## Anomaly and drift detection (part 3): rewrites exports/anomalies.csv and alerts.csv
 	$(RUN) python -m anomaly.detect $(ARGS)
+
+notify: ## Push critical open alerts to ALERT_WEBHOOK_URL (dry run without it); ARGS="--since 2022-01 --force"
+	$(RUN) python -m anomaly.notify $(ARGS)
 
 explain: ## Attribute each batch's global_score change to rules: exports/score_contributions.csv
 	$(RUN) python -m export.explain $(ARGS)
