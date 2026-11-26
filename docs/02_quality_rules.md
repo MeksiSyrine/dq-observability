@@ -43,6 +43,10 @@ règle ne coûte pas un parcours supplémentaire du dataset.
 
 Mesures : 46 272 lignes en 10,1 s (1,2 Go), 129 264 lignes en 15,6 s (1,5 Go).
 
+> Ce qui est découpé dans ce projet, c'est le **temps** — 87 lots traités l'un après l'autre
+> (`04`, §5.2) — et non le catalogue. Une passe par règle, ou pire par colonne, serait un défaut de
+> conception et non un arbitrage.
+
 ## 2. Portée d'évaluation : la décision structurante
 
 **Seules les règles de complétude examinent l'absence.** Toutes les autres dimensions n'évaluent que les
@@ -87,19 +91,26 @@ aux extrêmes relevés lors du profilage :
 | `VAL_VISIBILITY` | [0 ; 100] | 0 → 140 | capture la sentinelle |
 | `VAL_DISTANCE` | [0 ; 100] | 0 → 441,75 | borne abaissée de 500 à 100 : voir ci-dessous |
 
-`VAL_DISTANCE` était initialement bornée à 500 miles. Comme le maximum observé est 441,75 miles,
-Sur le dataset complet, VAL_DISTANCE détecte 86 enregistrements
-au-delà de 100 miles, là où la borne initiale de 500 n'en détectait aucun. Le nombre
-d'enregistrements concernés par la dimension Validité passe de 548 à 634, soit exactement
-ces 86 enregistrements : la règle contrôle désormais quelque chose.
-**aucune valeur ne pouvait franchir la borne** : la règle ne contrôlait rien. Une borne qu'aucune donnée
-ne peut atteindre est décorative. Elle a été ramenée à 100 miles, un embouteillage de plus de 100 miles
-n'étant pas crédible.
+**Une borne décorative, et sa correction.** `VAL_DISTANCE` était initialement bornée à 500 miles.
+Comme le maximum observé sur tout le dataset est 441,75 miles, **aucune valeur ne pouvait franchir
+cette borne** : la règle ne contrôlait rien. Une borne qu'aucune donnée ne peut atteindre est
+décorative. Elle a été ramenée à **100 miles**, un embouteillage de plus de 100 miles n'étant pas
+crédible.
+
+Effet mesuré sur le dataset complet : la règle détecte désormais **86 enregistrements**, là où la
+borne de 500 n'en détectait aucun. Le nombre d'enregistrements concernés par la dimension *Validité*
+passe de **548 à 634**, soit exactement ces 86 — sans recouvrement avec les autres règles de validité.
+La règle contrôle enfin quelque chose.
+
+À noter que ces 86 enregistrements ne sont pas des valeurs *sentinelles* comme les 548 précédents :
+441 miles est une valeur physiquement représentable, simplement invraisemblable pour un incident
+routier ponctuel. La borne relève ici d'un arbitrage de domaine, pas d'une limite physique, et c'est
+pour cela qu'elle est écrite dans le catalogue plutôt que dans le code.
 
 ### 3.2 Une règle que le profilage ne pouvait pas remplacer
 
 `CONF_ZIPCODE` détecte **150 codes postaux mal formés** sur le lot 2022-06. Le profilage ne pouvait pas
-les voir : `zipcode` est une colonne de texte, sa conversion ne échoue jamais, et `unreadable_count`
+les voir : `zipcode` est une colonne de texte, sa conversion n'échoue jamais, et `unreadable_count`
 vaut 0 pour toutes les colonnes du dataset. Seule une expression régulière révèle le défaut. C'est la
 justification concrète du type de règle `regex` dans le catalogue.
 
@@ -150,6 +161,10 @@ la règle de cohérence `CONS_WIND_CHILL` n'évalue que **370 enregistrements su
 lot**, et annonce une conformité de 1,0. Sa portée exige que `wind_chill_f` et `temperature_f` soient
 présents simultanément, condition presque jamais remplie en 2017. Une règle de cohérence qui porte sur
 moins de 1 % des données ne garantit rien, et seul le taux de couverture le montre.
+
+Sur l'ensemble des 87 lots, le minimum absolu est atteint par cette même règle au lot **2017-08, avec
+une couverture de 0,73 %** et toujours un taux de conformité de 1,00. C'est le cas que l'explorateur
+(`10`) affiche en première ligne, puisqu'il trie les règles par couverture croissante.
 
 ### 4.3 La correction
 
@@ -231,6 +246,11 @@ pondération par sévérité**, qui est exactement ce qui empêche ce comporteme
 **mesuré et publié** par dimension sans entrer dans le score. Il répond à l'exigence du sujet
 (« nombre d'enregistrements concernés ») et indique l'étendue réelle d'un défaut, sans dicter la note.
 
+> **Un score est un rapport, pas une moyenne.** La même propriété réapparaît deux fois ailleurs dans le
+> projet : elle impose la pondération par volume dans les mesures DAX du tableau de bord (`05`, §3.1),
+> et elle interdit de moyenner les scores des micro-lots dans la vérification streaming, qui additionne
+> les compteurs et recalcule (`04`, §6). Trois couches, la même contrainte.
+
 ### 5.4 Expliquer une variation du score : attribution par règle
 
 Un score qui baisse sans dire pourquoi n'est pas exploitable. `make explain` produit
@@ -281,6 +301,11 @@ Dans les deux cas, les quatre autres dimensions contribuent pour moins de 0,05 %
   la présence de `precipitation_in` passe de 12–18 % à 95–97 % dans **chacune** des trois sources,
   dont les volumes ne bougent presque pas. Les données météo sont donc jointes en aval des sources, et
   c'est cette jointure qui a changé.
+
+C'est le résultat central du projet : les détecteurs avaient correctement regroupé les signaux de
+juillet 2020 en un incident unique, mais lui avaient donné la **mauvaise cause**. L'erreur n'a pas été
+trouvée en relisant du code — elle a été trouvée parce que la décomposition somme *exactement* à la
+variation observée, ce qui permet de confronter le récit écrit aux chiffres. Le récit était faux.
 
 **Conséquence pour l'interprétation du score.** Sur données réelles, le score se comporte comme un
 **indice de complétude**. Les 11 règles critiques (`id`, `start_time`, coordonnées de départ, leur
@@ -336,7 +361,7 @@ deux lots de juin : ce sont des extrêmes **globaux**, répartis sur 87 mois.
 | Dimension | Score | Enregistrements concernés | Part du dataset |
 |---|---|---|---|
 | Complétude | 0,9527 | **4 145 223** | 53,6 % |
-| Validité | 1,0000 | 548 | 0,007 % |
+| Validité | 1,0000 | 634 | 0,008 % |
 | Unicité | 1,0000 | 0 | 0 % |
 | Cohérence | 0,9999 | 5 477 | 0,07 % |
 | Conformité | 1,0000 | 3 017 | 0,04 % |
@@ -351,8 +376,15 @@ Les règles de validité font enfin apparaître les sentinelles repérées au pr
 | `VAL_WIND_SPEED` | 21 | 1087 mph |
 | `VAL_VISIBILITY` | 15 | 140 mi |
 | `VAL_PRECIP` | 1 | 36,47 in |
+| **Sous-total sentinelles** | **548** | |
+| `VAL_DISTANCE` | 86 | distances > 100 mi (§3.1) |
+| **Total dimension Validité** | **634** | |
 
-Ces 548 enregistrements sur 7,7 millions étaient invisibles dans les deux lots de juin : un défaut rare
+Les 548 **sentinelles** sont des valeurs physiquement impossibles ; les 86 distances sont
+physiquement représentables mais invraisemblables pour un incident ponctuel. La distinction importe :
+les premières sont détectées par une limite physique, la seconde par un arbitrage de domaine.
+
+Ces 634 enregistrements sur 7,7 millions étaient invisibles dans les deux lots de juin : un défaut rare
 mais réel ne se voit qu'à l'échelle du dataset entier, ce qui justifie de conserver une exécution
 globale à côté du traitement par lots.
 
@@ -366,7 +398,8 @@ précisément ce que `records_affected` corrige.
 
 1. **Les bornes physiques sont des choix.** `VAL_TEMPERATURE` à [−60 ; 135] laisse passer une valeur
    fausse mais plausible (par exemple 75 °F un jour d'hiver). Les règles détectent l'impossible, pas
-   l'improbable.
+   l'improbable. `VAL_DISTANCE` à 100 miles est le cas limite : c'est un jugement de domaine, pas une
+   impossibilité physique.
 2. **Les poids ne sont pas validés empiriquement.** Il n'existe pas de vérité terrain sur le « vrai »
    coût relatif d'un défaut de complétude face à un défaut de validité.
 3. **La cohérence est sous-représentée** : 5 règles seulement, faute de relations entre colonnes
@@ -374,3 +407,9 @@ précisément ce que `records_affected` corrige.
 4. **Le score reste resserré** dans la partie haute de l'échelle. La correction du catalogue l'a rendu
    discriminant entre lots (0,93 contre 0,99), mais une interprétation absolue de « 0,99 » resterait
    trompeuse. Le tableau de bord (partie 5) affiche donc l'évolution du score, et non sa seule valeur.
+5. **La portée d'une règle décide de son indépendance au transport.** 47 des 49 règles portent sur une
+   ligne et donnent le même résultat quel que soit le découpage des données ; `UNIQ_ID` et `UNIQ_ROW`
+   portent sur un *ensemble* et ne le peuvent pas — un doublon dont les deux copies tombent dans des
+   micro-lots différents leur est invisible. Ce n'est pas un défaut d'écriture, c'est une propriété de
+   leur portée, mesurée par la vérification streaming (`06`, §6.5). Le catalogue ne déclare pas cette
+   propriété ; elle est implicite dans le type de règle.

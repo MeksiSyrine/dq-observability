@@ -198,6 +198,29 @@ def render(cmp: Comparison, title: str) -> str:
     return "\n".join(lines)
 
 
+def write_json_report(cmp: Comparison, path: Path, batch_id: str, batch: Side, stream: Side) -> None:
+    """The comparison as JSON, for the pipeline explorer (scripts/build_frontend.py).
+
+    No timestamp and no machine-specific value: the same comparison gives the same bytes, so a
+    page generated from it stays byte-for-byte reproducible.
+    """
+    def rows(checks):
+        return [{"name": c.name, "batch": c.batch, "stream": c.stream, "ok": c.ok, "note": c.note} for c in checks]
+
+    document = {
+        "batch_id": batch_id,
+        "verdict": cmp.ok,
+        "rows": {"batch": batch.rows, "stream": stream.rows},
+        "global_score": {"batch": batch.global_score, "stream": stream.global_score,
+                         "abs_diff": abs(batch.global_score - stream.global_score), "tolerance": SCORE_TOLERANCE},
+        "microbatches": stream.microbatches,
+        "checks": rows(cmp.checks),
+        "rules": rows(cmp.rules),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(document, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
 def write_report(cmp: Comparison, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8") as f:
@@ -286,9 +309,10 @@ def main(argv: list[str] | None = None) -> int:
 
     log.info("4/4 compare")
     records = read_microbatches(microbatch_dir)
-    cmp = compare(batch_side(reference, batch.batch_id, catalogue), stream_side(records, catalogue), catalogue,
-                  offset_problems(records, start, end))
+    batch_result, stream_result = batch_side(reference, batch.batch_id, catalogue), stream_side(records, catalogue)
+    cmp = compare(batch_result, stream_result, catalogue, offset_problems(records, start, end))
     write_report(cmp, args.out / "comparison.csv")
+    write_json_report(cmp, args.out.parent / "verify_report.json", batch.batch_id, batch_result, stream_result)
     print(render(cmp, f"Batch vs stream — {batch.batch_id}: same rows, Parquet partition vs Kafka topic "
                       f"{args.topic} (<= {args.max_offsets_per_trigger:,} records per micro-batch)"))
     return 0 if cmp.ok else 1

@@ -17,6 +17,7 @@ import csv
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -288,6 +289,50 @@ def check_injection_ground_truth() -> None:
         record(PASS, "injection ground truth", f"{len(rows):,} injected rows logged")
 
 
+# --------------------------------------------------------------------------- pipeline explorer
+FRONTEND_CHECK = "frontend page up to date"
+# Checks about the repository or about the page itself. Counted in the summary's total but not
+# listed in it: the page displays the summary, so listing them would make every verify run
+# change the page, and the next run report it stale.
+SELF_REFERENTIAL = {"working tree clean", "no data or secrets tracked", FRONTEND_CHECK}
+
+
+def write_summary(total: int) -> None:
+    """results/verify/summary.json: what the explorer shows as the recorded `make verify`."""
+    checks = [{"status": s, "name": n, "detail": d} for s, n, d in _results if n not in SELF_REFERENTIAL]
+    path = RESULTS / "verify" / "summary.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"total": total, "checks": checks}, indent=1, ensure_ascii=False) + "\n",
+                    encoding="utf-8")
+
+
+def check_frontend() -> None:
+    """frontend/index.html must be exactly what build_frontend.py generates from today's files.
+
+    The page is deterministic (no timestamp, no random id), so any byte of difference means the
+    exports or results changed after the page was generated: the page is stale.
+    """
+    page = ROOT / "frontend" / "index.html"
+    if not page.is_file():
+        record(FAIL, FRONTEND_CHECK, "frontend/index.html missing — run `make frontend`")
+        return
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import build_frontend
+        with tempfile.TemporaryDirectory() as tmp:
+            fresh = Path(tmp) / "index.html"
+            fresh.write_bytes(build_frontend.render(ROOT).encode("utf-8"))
+            same = fresh.read_bytes() == page.read_bytes()
+    except Exception as e:  # noqa: BLE001 — a generator crash is a failed check, not a crashed verify
+        record(FAIL, FRONTEND_CHECK, f"generator failed: {type(e).__name__}: {e}")
+        return
+    if same:
+        record(PASS, FRONTEND_CHECK, f"{page.stat().st_size:,} bytes, identical to a fresh generation")
+    else:
+        record(FAIL, FRONTEND_CHECK, "differs from a fresh generation: stale with respect to the exports — "
+                                     "run `make frontend`")
+
+
 # --------------------------------------------------------------------------------- reporting
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
@@ -307,6 +352,9 @@ def main() -> int:
     check_profiling_agrees(rules)
     check_anomalies_and_alerts()
     check_injection_ground_truth()
+    # Last, and after the summary it reads: the page shows the summary's total (this check included).
+    write_summary(total=len(_results) + 1)
+    check_frontend()
 
     width = max(len(n) for _, n, _ in _results)
     print()

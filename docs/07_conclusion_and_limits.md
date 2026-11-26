@@ -11,15 +11,26 @@
 | 5 — Monitoring Dashboard | Tableau de bord Power BI, les 6 visuels exigés plus une page d'explicabilité | `05_dashboard.md` |
 | Expérimentations | Temps d'exécution, performances selon le volume, taux d'anomalies, efficacité des règles mesurée contre une vérité terrain | `06_experiments.md` |
 
+Quatre éléments ont été ajoutés au-delà du sujet :
+
+| Ajout | Ce qu'il apporte | Où |
+|---|---|---|
+| **Notification des incidents** | transport enfichable (`dryrun`, `webhook`, `email`), déduplication par `(incident, lot, transport)`, digest HTML français | `03`, §7.1 |
+| **PoC streaming Kafka** | vérifie que le moteur de règles est indifférent au transport : score identique au dernier chiffre | `09_streaming_poc.md` |
+| **Explorateur de pipeline** | page générée depuis les exports, déterministe, contrôlée octet à octet par `make verify` | `10_pipeline_explorer.md` |
+| **Vérification automatisée** | `scripts/verify.py` : 22 contrôles qui relisent les artefacts produits et les confrontent entre eux | `scripts/verify.py` |
+
 Le sujet insiste : « l'objectif n'est pas simplement de développer un pipeline de traitement de
-données, mais de concevoir une véritable solution de surveillance ». Trois éléments distinguent la
+données, mais de concevoir une véritable solution de surveillance ». Quatre éléments distinguent la
 plateforme d'un simple pipeline :
 
 - elle **mesure sa propre efficacité** contre des défauts injectés dont elle connaît la position
   exacte, au lieu de supposer que ses règles fonctionnent ;
 - elle **explique** une variation de score en désignant la règle et la colonne responsables, au lieu
   d'afficher un chiffre ;
-- elle **regroupe** les signaux corrélés en incidents, au lieu d'empiler des alertes indépendantes.
+- elle **regroupe** les signaux corrélés en incidents, au lieu d'empiler des alertes indépendantes ;
+- elle **se contrôle elle-même** : 292 tests sur des défauts connus, et 22 contrôles qui relisent ce
+  qu'elle a produit.
 
 ## 2. Ce que la plateforme a trouvé dans les données
 
@@ -37,6 +48,20 @@ Tous ces constats sont des sorties de la plateforme, pas des hypothèses de dép
 5. **Une complétude très instable dans le temps** : `precipitation_in` est absente à 90,0 % en juin
    2017 et à 3,5 % en juin 2022.
 
+Trois constats supplémentaires portent sur la plateforme elle-même, et non sur les données. Ils sont
+apparus tardivement, en lisant des sorties réelles plutôt qu'en relisant du code.
+
+6. **Une alerte qui ne peut pas se refermer.** Celle de `precipitation_in` est ouverte depuis
+   85 lots consécutifs, parce que sa référence fixe (28,51 %) est la moyenne de deux régimes
+   incompatibles et ne décrit aucune période réellement observée (`03`, §10.10).
+7. **Un défaut persistant érode sa propre détectabilité.** Sur `end_lat`, la même valeur observée —
+   exactement 0 — obtient z = −5,46 puis z = −3,51 à deux lots d'intervalle, parce que la fenêtre
+   glissante absorbe l'anomalie qu'elle sert à juger (`03`, §3.4).
+8. **La portée d'une règle décide de son indépendance au transport.** La vérification streaming
+   prouve que 47 règles sur 49 donnent le même résultat en lot et en flux, et prouve que les deux
+   autres **ne peuvent pas** le donner : la portée de `UNIQ_ID` et `UNIQ_ROW` est l'ensemble, pas la
+   ligne (`06`, §6.5).
+
 ## 3. Ce qui a bien fonctionné
 
 **La validation par confrontation aux données.** Deux lacunes réelles du catalogue ont été trouvées
@@ -45,8 +70,9 @@ en exécutant la plateforme sur deux lots éloignés dans le temps, jamais en re
 - le catalogue initial ne couvrait pas les quatre colonnes les plus incomplètes du dataset, si bien
   que deux lots séparés de cinq ans obtenaient des scores distants de 0,0000624 alors que la
   complétude d'une colonne passait de 90 % à 3,5 % d'absence ;
-- un taux de conformité de 1,0 pouvait masquer une règle n'évaluant que 0,8 % du lot, ce qui a
-  conduit à introduire la **couverture** comme mesure de premier plan.
+- un taux de conformité de 1,0 pouvait masquer une règle n'évaluant que 0,73 % du lot
+  (`CONS_WIND_CHILL`, lot 2017-08), ce qui a conduit à introduire la **couverture** comme mesure de
+  premier plan.
 
 **Les tests à défauts connus.** Chaque module est testé sur des données dont les défauts sont
 comptés à l'avance, ce qui permet d'affirmer des nombres exacts plutôt que l'absence d'erreur.
@@ -54,6 +80,9 @@ comptés à l'avance, ce qui permet d'affirmer des nombres exacts plutôt que l'
 **Le choix des références, tranché par la mesure.** Référence globale disqualifiée (elle rate le
 creux de juillet 2020), fenêtre glissante retenue pour le volume, référence saisonnière
 indispensable pour la dérive numérique (PSI de la température : 1,0 → 0,048).
+
+**Les sorties confrontées à une prédiction écrite à l'avance.** C'est la méthode qui a produit les
+huit constats de la section 2. Aucun n'a été trouvé en relisant du code.
 
 ## 4. Limites
 
@@ -63,6 +92,7 @@ indispensable pour la dérive numérique (PSI de la température : 1,0 → 0,048
   distinguerait date d'événement et date d'arrivée, et la différence entre les deux est elle-même un
   indicateur de qualité que ce dataset ne permet pas de calculer.
 - **Un dataset statique.** L'« arrivée progressive » est une simulation : les 87 lots existent déjà.
+  Le PoC streaming (`09`) rejoue un mois par Kafka, mais la source reste le même fichier.
 - **Un schéma figé.** Les 87 lots proviennent du même fichier Parquet. La détection de dérive de
   schéma ne peut être démontrée que par injection.
 - **Des données trop propres pour certaines dimensions.** Unicité et conformité ne peuvent pas être
@@ -84,14 +114,40 @@ indispensable pour la dérive numérique (PSI de la température : 1,0 → 0,048
 
 ### 4.3 Limites de mesure
 
-- **Les mesures de temps sont valables à l'intérieur d'une session, pas entre sessions.** Une même
-  configuration a été chronométrée à 12,1 s puis 17,8 s sur la même machine, un facteur **1,47**
-  constant entre tailles de données — signature d'un changement d'état du processeur (machine
-  portable à faible enveloppe thermique) et non d'un effet de cache ou de concurrence. Les résultats
-  sont donc présentés en **rapports** et non en valeurs absolues.
+- **Les mesures de temps sont valables à l'intérieur d'une session, pas entre sessions.** La même
+  configuration mesurée cinq fois dans la journée s'étend sur **19 %** au sein d'une session et
+  **58 %** d'une session à l'autre (`06`, §1.3). Sur un couple de mesures, le rapport observé était
+  de **1,47 et constant entre tailles de données** — signature d'un changement d'état du processeur
+  (portable à faible enveloppe thermique) et non d'un effet de cache ou de concurrence, deux
+  hypothèses testées et écartées avant celle-ci. Les résultats sont donc présentés en **rapports** et
+  non en valeurs absolues, et un écart inférieur à 20 % n'est pas interprété.
 - **`peak_rss_mb` est un maximum cumulé** : la JVM ne restitue pas la mémoire. Chaque configuration
   s'exécute dans un processus séparé pour que la mesure ait un sens.
 - **Un seul nœud.** Les résultats ne disent rien du comportement sur un vrai cluster.
+
+### 4.4 Limites structurelles
+
+Quatre frontières de conception, toutes constatées sur données réelles et toutes documentées à
+l'endroit où elles se manifestent.
+
+1. **La dérive de schéma est détectée, pas absorbée.** Le pipeline signale l'apparition, la
+   disparition ou le changement de type d'une colonne, mais ne s'y adapte pas : une colonne supprimée
+   ferait échouer le moteur de règles au lot suivant. C'est le comportement souhaitable pour un
+   contrat de données, qui doit être renégocié explicitement, mais c'est une frontière et non une
+   fonctionnalité.
+2. **Le regroupement en incidents est temporel, pas causal.** Il réunit ce qui survient ensemble, pas
+   ce qui porte sur la même entité : `end_lat` apparaît ainsi dans trois des douze incidents
+   critiques ouverts, pour un seul changement sous-jacent (`03`, §10.11).
+3. **Le système ne contrôle pas la qualité de ses propres références.** Une référence fixe bimodale
+   produit une alerte incapable de se refermer ; une référence glissante absorbe le défaut qu'elle
+   mesure. Les deux sont mesurés (`03`, §3.4 et §10.10), aucun n'est détecté automatiquement.
+4. **Le seuil est symétrique**, donc une amélioration non annoncée est signalée comme une
+   dégradation. C'est défendable pour un système de *qualité*, mais la restitution ne distingue pas
+   les deux directions (`03`, §10.12).
+
+Ces quatre limites partagent une origine commune : le système mesure correctement ce qu'on lui a
+demandé de mesurer, et ne sait pas reconnaître quand la question posée est mal cadrée. C'est, en
+substance, la limite de toute approche déclarative — et c'est aussi ce qui la rend auditable.
 
 ## 5. Comparaison avec les outils existants
 
@@ -101,11 +157,11 @@ La question se pose : pourquoi ne pas avoir utilisé **Great Expectations**, **S
 |---|---|---|
 | Déclaration des règles | suites d'*expectations* (Python ou YAML) | catalogue YAML, 8 types de règles |
 | Exécution | moteur propre, connecteurs multiples | Spark, deux jobs par lot quel que soit le nombre de règles |
-| Documentation générée | *Data Docs*, HTML automatique | aucune — remplacée par le tableau de bord |
+| Documentation générée | *Data Docs*, HTML automatique | explorateur généré depuis les exports, contrôlé octet à octet |
 | Dérive de distribution | partielle, via extensions | PSI, KS, Jensen-Shannon, trois types de référence |
 | Score agrégé | absent nativement | pondéré par sévérité et par dimension |
 | Explicabilité d'une variation | absente | décomposition par règle et par colonne |
-| Alertes, incidents | via l'orchestrateur | déduplication, hystérésis, regroupement en incidents |
+| Alertes, incidents | via l'orchestrateur | déduplication, hystérésis, regroupement, notification multi-transport |
 | Mesure de sa propre efficacité | absente | injection de fautes et précision/rappel par règle |
 
 **Ce qu'un outil établi ferait mieux** : l'écosystème, les connecteurs, les *Data Docs*, la
@@ -122,28 +178,41 @@ immédiatement.
 
 Ce qui changerait avec un volume de production, par ordre de priorité :
 
-| Besoin | Solution | Pourquoi ce n'est pas fait ici |
+| Besoin | Solution | État |
 |---|---|---|
-| Stockage distribué | HDFS ou stockage objet (S3) | Une seule machine : Spark lit par URI, seul le chemin changerait |
-| Ingestion continue | Kafka + Spark Structured Streaming | Le dataset est statique ; les micro-lots simulent l'arrivée |
-| Orchestration | Airflow ou Dagster | `Makefile` suffisant pour 87 lots ; Airflow serait disproportionné |
-| Stockage des métriques | PostgreSQL ou un entrepôt | Les CSV sont lus directement par Power BI, sans dépendance supplémentaire |
-| Référence de dérive | fenêtre figée, réévaluée périodiquement | La référence actuelle inclut les lots évalués |
-| Format de table | Delta Lake ou Iceberg | Apporterait le versionnement et le *time travel* des métriques |
+| Stockage distribué | HDFS ou stockage objet (S3) | Non fait : une seule machine, Spark lit par URI, seul le chemin changerait |
+| Ingestion continue | Kafka + Spark Structured Streaming | **Prouvé en PoC** (`09`) : le moteur est inchangé, le score est identique. Reste à faire : exactly-once sous panne, topic multi-partitions, source réellement continue |
+| Diffusion des alertes | webhook ou courriel | **Fait** (`03`, §7.1) : transport enfichable, mode à blanc par défaut |
+| Orchestration | Airflow ou Dagster | Non fait : `Makefile` suffisant pour 87 lots ; Airflow serait disproportionné |
+| Stockage des métriques | PostgreSQL ou un entrepôt | Non fait : les CSV sont lus directement par Power BI, sans dépendance supplémentaire |
+| Référence de dérive | fenêtre figée, réévaluée périodiquement | Non fait : la référence actuelle inclut les lots évalués |
+| Format de table | Delta Lake ou Iceberg | Non fait : apporterait le versionnement et le *time travel* des métriques |
 
 Le coût fixe mesuré de **3,46 s par lot** (`04` §5.1) est lui-même un enseignement pour la mise à
 l'échelle : en micro-lots, la taille du lot compte autant que le volume total. Un flux temps réel
 découpé en lots d'une minute paierait ce coût 1 440 fois par jour, ce qui plaiderait pour un
-traitement en continu plutôt que par micro-lots.
+traitement en continu plutôt que par micro-lots — ce que le PoC de la partie 9 commence à explorer,
+puisque ses 8 micro-lots traitent un mois en une seule session Spark.
 
 ## 7. Pistes d'amélioration
 
-Par valeur décroissante au regard de l'effort :
+Par valeur décroissante au regard de l'effort. Les deux premières découlent directement des limites
+structurelles de la section 4.4.
 
-1. **Détection de dérive de schéma** sur un flux réel, avec un contrat de données versionné.
-2. **Mise en quarantaine** des enregistrements rejetés, plutôt qu'un simple comptage.
-3. **Diffusion des alertes** vers Slack, Telegram ou courriel, avec un niveau d'escalade.
-4. **Seuils appris** plutôt que conventionnels : l'expérience D fournit déjà les courbes
-   précision/rappel qui permettraient de les calibrer automatiquement.
-5. **Lignage des données** : relier une métrique au lot et à la version de code qui l'ont produite.
-6. **Comparaison exécutée** avec Great Expectations, au-delà de l'analyse de la section 5.
+1. **Un second axe de regroupement des incidents, par colonne**, pour fusionner les trois incidents
+   qui portent sur `end_lat`. Le regroupement temporel resterait, le regroupement par entité s'y
+   ajouterait.
+2. **Une sévérité orientée** : même seuil de détection, deux canaux — la dégradation en alerte,
+   l'amélioration en information.
+3. **Détecter qu'une référence fixe est bimodale** et refuser de l'utiliser, ou la segmenter par
+   régime. C'est la seule correction qui refermerait l'alerte de `precipitation_in`.
+4. **Mise en quarantaine** des enregistrements rejetés, plutôt qu'un simple comptage.
+5. **Suivi du volume par `Source`**, où une panne d'une source ne serait plus noyée dans la
+   variabilité des autres — la piste issue de l'angle mort mesuré en `06`, §4.5.
+6. **Seuils appris** plutôt que conventionnels : l'expérience D fournit déjà les éléments qui
+   permettraient de les calibrer, à condition d'injecter davantage de fautes.
+7. **Lignage des données** : relier une métrique au lot et à la version de code qui l'ont produite.
+8. **Compléter le PoC streaming** : exactly-once sous panne, topic multi-partitions, et une
+   stratégie pour les deux règles à portée d'ensemble — fenêtre glissante avec état, ou évaluation
+   différée en fin de lot logique.
+9. **Comparaison exécutée** avec Great Expectations, au-delà de l'analyse de la section 5.

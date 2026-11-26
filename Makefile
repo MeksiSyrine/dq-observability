@@ -13,7 +13,7 @@ export COMPOSE_IGNORE_ORPHANS := 1
 
 .DEFAULT_GOAL := help
 .PHONY: help build shell download convert shape profile rules rules-month pipeline inject detect notify experiments explain test clean \
-	stream-up stream-produce stream-consume stream-verify stream-down
+	stream-up stream-produce stream-consume stream-verify stream-down frontend frontend-serve
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-15s %s\n", $$1, $$2}'
@@ -79,11 +79,19 @@ stream-down: ## Remove the Kafka containers (topic included) and the streaming c
 	$(KAFKA) rm --stop --force --volumes kafka kafka-init
 	rm -rf results/streaming/_checkpoint
 
-test: ## Run the unit tests
-	$(RUN) pytest -q
+test: ## Run the unit tests (JUnit report in results/tests/, read by the pipeline explorer)
+	$(RUN) pytest -q --junitxml=results/tests/junit.xml
 
 clean: ## Remove generated Parquet data and results (keeps raw CSV)
 	rm -rf data/bronze/* results/*.json results/*.csv results/profiling results/rules
 
 verify: ## Check the outputs are consistent and the deliverables are present
 	python3 scripts/verify.py
+
+# Pipeline explorer (docs/10): a static page generated from the exports. Standard library only,
+# run on the host like verify — no container, no network.
+frontend: ## Generate frontend/index.html from exports/ and results/ (open it with file://)
+	python3 scripts/build_frontend.py
+
+frontend-serve: frontend ## Serve the explorer on 127.0.0.1:8080 with 4 whitelisted commands; ARGS="--port 8081"
+	python3 scripts/serve_frontend.py $(ARGS)

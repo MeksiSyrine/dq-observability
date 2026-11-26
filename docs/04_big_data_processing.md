@@ -45,11 +45,12 @@ Cinq fichiers CSV dans `exports/`, lus directement par Power BI.
 | `batch_metrics` | 87 | une ligne par lot : volume, score global, score et enregistrements concernés par dimension, durée, mémoire |
 | `rule_results` | 4 263 | 87 × 49 : résultat détaillé de chaque règle sur chaque lot |
 | `attribute_completeness` | 4 002 | 87 × 46 : taux de complétude par attribut et par lot (exigé par le tableau de bord) |
-| `anomalies` | — | une ligne par évaluation de détecteur (partie 3) |
-| `alerts` | — | une ligne par alerte, dédupliquée (partie 3) |
+| `anomalies` | 27 579 | une ligne par évaluation de détecteur (partie 3) |
+| `alerts` | 156 | une ligne par alerte, dédupliquée (partie 3) |
 
 Les comptes `87 × 49 + 1` et `87 × 46 + 1` ont servi de contrôle d'intégrité : aucun lot n'a été
-sauté ni traité deux fois.
+sauté ni traité deux fois. Ces contrôles sont désormais automatisés dans `scripts/verify.py`
+(`make verify`), qui relit les fichiers produits et les confronte entre eux — 22 contrôles.
 
 ## 4. Reprise d'exécution
 
@@ -106,6 +107,10 @@ l'exécution globale deux, puisqu'elle ne calcule pas la complétude par attribu
 
 Le surcoût de 7× est donc le prix du réalisme, et il est documenté comme tel plutôt que subi.
 
+Ce découpage porte sur le **temps**, pas sur les règles : à l'intérieur d'un lot, le moteur évalue
+les 49 règles en une seule agrégation. Une passe par règle, ou pire par colonne, serait un défaut de
+conception et non un arbitrage — c'est écrit comme tel dans `CLAUDE.md`.
+
 ### 5.3 Deux limites de mesure
 
 Elles conditionnent le protocole des expérimentations (`06_experiments.md`).
@@ -123,13 +128,49 @@ Ce second effet explique aussi la dérive des durées : la médiane passe de 5,4
 6,5 s sur les lots 45 à 87. Les lots y sont plus gros (médiane 68 257 contre 129 264 lignes), mais la
 pression mémoire croissante y contribue également.
 
-## 6. Choix et justifications — résumé
+## 6. Du lot simulé au flux réel
+
+La section 1 dit que la plateforme **simule** l'arrivée progressive des données. Le proof of concept
+de `docs/09` remplace la simulation par une arrivée réelle : les lignes d'un mois sont publiées dans
+un topic Kafka, et Spark Structured Streaming les consomme en micro-lots.
+
+L'intérêt n'est pas le streaming en soi, c'est ce qu'il **vérifie**. Le consommateur appelle
+`evaluate_batch` **à l'intérieur de `foreachBatch`**, avec exactement les mêmes arguments que la
+boucle de la section 1 : dans `foreachBatch`, un micro-lot Structured Streaming *est* un DataFrame
+statique ordinaire. Le moteur de règles n'a donc pas été modifié d'une ligne, et un test vérifie
+mécaniquement qu'il s'agit bien de sa fonction et non d'une copie.
+
+Résultat sur 2020-07 : **35 229 lignes, 8 micro-lots, score global identique au dernier chiffre**
+(0,978676652715064 des deux côtés) et `failed_count` identique sur les 49 règles.
+
+**Un point de méthode propre à cette partie : les scores de micro-lots ne se moyennent pas.** Les
+8 micro-lots scorent entre 0,9780 et 0,9922 alors que le mois entier vaut 0,978677. La vérification
+additionne donc les compteurs de chaque règle et recalcule le score avec `conformity_rate` et les
+fonctions du moteur ; des compteurs égaux donnent alors un score *exactement* égal. C'est la même
+propriété qui a fait écarter le score par enregistrement (`02`, §4) et qui impose la pondération par
+volume dans le tableau de bord (`05`) : **un score est un rapport, pas une moyenne.** Trois couches
+différentes, la même contrainte.
+
+Et un résultat qui n'était pas recherché : la vérification prouve que **47 règles sur 49 sont
+indifférentes au transport**, et prouve que les deux autres **ne peuvent pas l'être**. La portée de
+`UNIQ_ID` et `UNIQ_ROW` est l'ensemble, pas la ligne : un doublon dont les deux copies tombent dans
+des micro-lots différents est invisible à une règle dont la fenêtre est le micro-lot. Le découpage en
+micro-lots, étudié ici comme un coût de performance, est donc aussi une **frontière sémantique** —
+les règles à portée de ligne composent sous le micro-batching, les règles à portée d'ensemble non.
+
+Le PoC reste en marge du pipeline et ne le remplace pas : Kafka vit dans un `docker-compose.kafka.yml`
+séparé, et le pipeline fonctionne Kafka arrêté. Les limites de cette vérification — exactly-once sous
+panne, topic multi-partitions — sont énoncées dans `docs/09`.
+
+## 7. Choix et justifications — résumé
 
 | Choix | Justification | Alternative écartée |
 |---|---|---|
 | Lot = 1 mois d'événements | Aligné sur la partition Parquet ; 87 points pour la détection de dérive | Lot hebdomadaire (lecture inefficace), annuel (8 points) |
 | Ordre chronologique | Indispensable à la fenêtre glissante | Ordre arbitraire ou parallèle |
 | Boucle par lot | Simule l'arrivée progressive ; fournit les durées par lot | Passe unique groupée : 7× plus rapide, mais ne simule rien |
+| Toutes les règles en une agrégation par lot | Le découpage porte sur le temps, pas sur les règles | Une passe par règle ou par colonne : défaut de conception |
 | Reprise par `batch_metrics` | Une exécution de 10 min ne doit pas repartir de zéro | Recalcul systématique |
 | Sortie en CSV | Lue directement par Power BI, sans connecteur | Base PostgreSQL (dépendance supplémentaire) |
 | 3 jobs Spark par lot | Règles (2) + complétude des 46 colonnes (1), chacun en agrégation large | Une boucle par colonne : 46 parcours au lieu d'un |
+| PoC de flux **en marge**, pas en remplacement | Vérifie la portabilité annoncée sans mettre en jeu le livrable ; le pipeline tourne Kafka arrêté | Remplacer la boucle par Kafka |

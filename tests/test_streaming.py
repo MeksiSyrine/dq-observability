@@ -186,6 +186,20 @@ def test_duplicate_split_across_microbatches_is_reported_not_hidden(spark, bronz
     assert next(c for c in cmp.checks if c.name == "rows").ok  # every row was scored, only uniqueness differs
 
 
+def test_json_report_is_complete_and_reproducible(spark, bronze, catalogue, records, batch_ref, tmp_path):
+    mbs = _stream(spark, bronze, catalogue, records, tmp_path, chunk=4)
+    stream = verify.stream_side(mbs, catalogue)
+    cmp = verify.compare(batch_ref, stream, catalogue, verify.offset_problems(mbs, 0, 10))
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    verify.write_json_report(cmp, a, BATCH, batch_ref, stream)
+    verify.write_json_report(cmp, b, BATCH, batch_ref, stream)
+    assert a.read_bytes() == b.read_bytes()
+    doc = json.loads(a.read_text(encoding="utf-8"))
+    assert doc["verdict"] is True and doc["rows"] == {"batch": 10, "stream": 10} and doc["microbatches"] == 3
+    assert [r["name"].rstrip(" †") for r in doc["rules"]] == [r.id for r in catalogue.rules]
+    assert doc["global_score"]["abs_diff"] == 0.0
+
+
 def test_replayed_epoch_overwrites_its_file(spark, bronze, catalogue, records, tmp_path):
     schema = bronze_schema(spark, bronze, find_batch(bronze, BATCH))
     scorer = MicroBatchScorer(catalogue, schema, tmp_path / "mb")

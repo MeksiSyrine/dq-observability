@@ -95,6 +95,13 @@ d'avril 2019 déclenche une alerte (z = +4,93), puis mai 2019 obtient z = 3,35, 
 de 3,5**, et le détecteur se tait. L'adaptation a fonctionné, mais de peu. La référence fixe existe
 précisément pour couvrir cet angle mort.
 
+Le phénomène s'observe aussi en sens inverse, et plus nettement. Sur `end_lat` (`INC-2022-09`), le
+taux de manquants vaut **exactement 0** aux lots 2022-10 et 2023-01 ; le score robuste passe pourtant
+de **−5,46 à −3,51**, soit 36 % de magnitude perdue pour une valeur observée identique. La référence
+glissante vaut 0,1987 au premier lot et 0,1729 au second : les lots anormaux entrent progressivement
+dans la fenêtre qui sert à les juger, la médiane descend et le MAD se resserre. **Un défaut persistant
+érode sa propre détectabilité.**
+
 ## 4. Deux détecteurs, deux angles morts complémentaires
 
 Résultat le plus utile de cette partie pour justifier l'architecture :
@@ -359,7 +366,11 @@ volontairement plus stricte que celle des alertes.
   l'exécution suivante. Le code de sortie reste 0 : une panne du serveur de courriel ne doit pas
   faire échouer la chaîne de traitement ; l'échec est visible dans le résumé et dans `sent.csv`.
 
-La notification suppose que le dernier lot traité est le plus récent. En déploiement incrémental, still_open signifie « ouverte à l'instant présent ». Sur un rejeu historique, comme ici, elle signifie « ouverte à la fin du rejeu » — le mécanisme est identique, seule la référence temporelle change. C'est la raison pour laquelle --since existe : il permet de restreindre la notification à une fenêtre récente.
+**Portée temporelle.** La notification suppose que le dernier lot traité est le plus récent. En
+déploiement incrémental, `still_open` signifie « ouverte à l'instant présent ». Sur un rejeu
+historique, comme ici, elle signifie « ouverte à la fin du rejeu » — le mécanisme est identique,
+seule la référence temporelle change. C'est précisément la raison d'être de l'option `--since`, qui
+restreint la notification aux incidents ouverts à partir d'un lot donné.
 
 ## 8. Injection de fautes : construire la vérité terrain
 
@@ -511,3 +522,30 @@ low-confidence evidence ») et l'évaluation correspondante porte `confidence = 
 9. **Le contrôle de colonnes lit les fichiers du lot.** Il suppose une partition par lot, comme dans
    le bronze ; une source qui livrerait un lot réparti sur plusieurs schémas serait vue comme
    l'union de leurs colonnes.
+10. **Une référence fixe bimodale produit une alerte structurellement incapable de se refermer.**
+    L'alerte de `precipitation_in` est ouverte depuis **85 lots consécutifs**. La colonne était
+    manquante à 92,8 % au début de la série et à 5,9 % à la fin ; la référence fixe vaut 28,51 %,
+    soit la moyenne de deux régimes incompatibles. Elle ne décrit **aucune période réellement
+    observée**, et l'hystérésis ne peut donc jamais la refermer : la série devrait revenir à une
+    valeur qu'elle n'a jamais occupée durablement. `wind_chill_f` suit exactement le même profil
+    (86,8 % puis 4,0 %, référence à 25,87 %). La correction ne relève pas de l'hystérésis mais de la
+    référence : détecter qu'une référence fixe est bimodale et refuser de l'utiliser, ou la segmenter
+    par régime. C'est le pendant de l'érosion décrite au §3.4 — une référence fixe n'oublie jamais,
+    une référence glissante oublie trop vite, et c'est pourquoi le système en compare trois.
+11. **Le regroupement en incidents est temporel, pas causal.** Il réunit les symptômes apparus dans
+    la même fenêtre, sans aucune notion d'entité. Sur juillet 2020 ce choix s'est révélé correct
+    (§7). Ailleurs il fragmente une évolution unique : parmi les 12 incidents critiques encore
+    ouverts, **trois portent sur `end_lat`** — complétude contre référence fixe, complétude contre
+    fenêtre glissante, et distribution contre référence saisonnière. Trois références franchissent
+    leurs seuils à trois moments différents sur la même colonne, et produisent trois incidents là où
+    un seul changement est en cause. Un second axe de regroupement, par colonne, les fusionnerait ;
+    il n'a pas été implémenté, et le cas n'est apparu qu'en lisant un digest de notification réel.
+12. **Le seuil est symétrique : une amélioration est signalée comme une dégradation.** Au dernier
+    lot, `end_lat` et `end_lng` atteignent **0 % de valeurs manquantes** contre une référence fixe à
+    44,03 % ; l'écart vaut −0,4403 et la sévérité calculée est **critique**. Le système lève donc une
+    alerte critique parce que la donnée est devenue parfaite. Le comportement est assumé — pour un
+    système de *qualité*, un changement de régime non annoncé est un risque dans les deux sens, et un
+    passage brutal de 44 % à 0 % signale une modification du pipeline amont qui mérite d'être vue.
+    Mais la **restitution** n'est pas assez fine : un système opérationnel enverrait la dégradation
+    en alerte et l'amélioration en information, avec le même seuil de détection et deux canaux
+    différents. C'est une amélioration de la couche de notification, pas de la couche de détection.

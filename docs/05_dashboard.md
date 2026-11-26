@@ -17,7 +17,7 @@ Six fichiers, importés **séparément** :
 | `batch_metrics` | 87 | une ligne par lot — pivot du modèle |
 | `rule_results` | 4 263 | 87 lots × 49 règles |
 | `attribute_completeness` | 4 002 | 87 lots × 46 colonnes |
-| `anomalies` | 20 967 | une ligne par évaluation de détecteur |
+| `anomalies` | 27 579 | une ligne par évaluation de détecteur, contrôles de schéma compris |
 | `alerts` | 156 | une ligne par condition dédupliquée |
 | `score_contributions` | 4 214 | 86 transitions × 49 règles |
 
@@ -76,6 +76,11 @@ Score global pondéré = DIVIDE(
 
 Une moyenne simple donnerait à janvier 2016 (**7 enregistrements**) le même poids qu'à avril 2022
 (**196 687**). Le score affiché doit refléter la qualité des **données**, pas la moyenne des lots.
+
+C'est la même propriété que celle qui a fait écarter le score par enregistrement (`02` §4) et qui
+impose, dans la vérification streaming, d'additionner les compteurs plutôt que de moyenner les scores
+des micro-lots (`04` §6) : **un score est un rapport, pas une moyenne.** Trois couches différentes,
+la même contrainte.
 
 ### 3.2 Complétude pondérée, et non moyenne des taux par lot
 
@@ -147,8 +152,10 @@ impossible : `log(0)` n'existe pas, et l'unicité vaut 0.
 | `VAL_PRECIP` | 0,59 | **1,00** |
 
 Deux règles annonçant une conformité **parfaite** en n'évaluant qu'environ 60 % des données. En
-filtrant sur **2017** dans le segment, `CONS_WIND_CHILL` tombe à **0,008** : conformité parfaite sur
-0,8 % du lot, `wind_chill_f` n'étant presque jamais renseigné cette année-là.
+filtrant sur **2017** dans le segment, `CONS_WIND_CHILL` tombe à **0,008** — conformité parfaite sur
+0,8 % des données de l'année, `wind_chill_f` n'étant presque jamais renseigné à cette période. Lot par
+lot, le minimum est atteint en **2017-08 avec une couverture de 0,73 %**, pour un taux de conformité
+toujours égal à 1,00.
 
 Cette page vérifie aussi un choix de la partie 2 : `VAL_DISTANCE` détecte **86** enregistrements
 depuis l'abaissement de sa borne de 500 à 100 miles, là où elle n'en détectait aucun.
@@ -164,9 +171,11 @@ Le visuel combiné a été préféré à deux graphiques séparés parce qu'il r
 visible : en juillet 2020 la courbe de volume s'effondre de 100 471 à 35 229 enregistrements au moment
 même où les colonnes d'anomalies culminent. Un seul événement, deux symptômes.
 
-Les chiffres illustrent par ailleurs l'effet de la déduplication : sur **20 967 évaluations**,
-**4 115** sont signalées (2 321 critiques et 1 794 avertissements), qui se réduisent à **156 alertes**
-réparties en **46 incidents** — une compression de 26×.
+Les chiffres illustrent par ailleurs l'effet de la déduplication. `anomalies.csv` compte
+**27 579 évaluations**, dont **6 612 contrôles de schéma, tous sains** (`03` §5 bis) et qui n'ouvrent
+donc aucune alerte. Sur les **20 967 évaluations des détecteurs statistiques**, **4 115** sont
+signalées (2 321 critiques et 1 794 avertissements), qui se réduisent à **156 alertes** réparties en
+**46 incidents** — une compression de 26×.
 
 ### Page 4 — Pourquoi le score a-t-il changé ?
 
@@ -194,12 +203,38 @@ d'un facteur commun. L'attribution nomme la cause. Deux lots, la même page, deu
 | Palette de sévérité constante | critique rouge, avertissement orange, info bleu, sur toutes les pages |
 | Étiquettes de données sur les barres très inégales | rendre lisible sans déformer l'échelle |
 
-## 6. Captures d'écran
+## 6. Deux restitutions, deux questions
+
+Le projet livre deux artefacts visuels, et la séparation entre les deux est délibérée.
+
+| | Question posée | Source | Format |
+|---|---|---|---|
+| Tableau de bord Power BI | **Que disent les données ?** | `exports/` | `.pbix`, interactif |
+| Explorateur de pipeline (`10`) | **Que fait le système, et que produit-il ?** | `exports/`, `results/`, `config/` | page HTML générée |
+
+Le tableau de bord suppose le système connu et en montre le résultat. L'explorateur suppose
+l'inverse : il montre les étapes, leurs commandes, leurs artefacts réels et la décision prise à
+chacune.
+
+**La règle qui les sépare : l'explorateur ne reproduit aucun visuel du tableau de bord.** Une courbe
+du score et un histogramme de volume y figurent uniquement comme repères dans le parcours. Le jour où
+les deux se recouvrent, l'un des deux est de trop.
+
+Une différence de garantie mérite d'être signalée, parce qu'elle n'est pas à l'avantage du tableau de
+bord : l'explorateur est **généré et déterministe**, donc `make verify` le régénère et le compare
+octet pour octet à ce que contiennent les exports — une page périmée devient un contrôle en échec. Le
+`.pbix` est construit à la main et n'offre pas cette garantie : il peut vieillir sans que rien ne le
+signale. C'est une limite du format, pas un oubli.
+
+## 7. Captures d'écran
 
 Dans `dashboard/` : `page1_overview.png`, `page2_rules.png`, `page3_alerts.png`,
 `page4_explainability.png`. Le fichier source est `dashboard/dq_observability.pbix`.
 
-## 7. Limites
+Ces captures sont également intégrées à l'explorateur (`10`), ce qui permet de poursuivre une
+présentation si Power BI refuse de s'ouvrir.
+
+## 8. Limites
 
 1. **Actualisation manuelle.** Le rapport lit des CSV ; il n'y a ni passerelle ni actualisation
    planifiée. En production, les métriques iraient dans une base interrogée directement.
@@ -210,3 +245,8 @@ Dans `dashboard/` : `page1_overview.png`, `page2_rules.png`, `page3_alerts.png`,
 4. **L'explicabilité porte sur la variation entre deux lots consécutifs**, pas sur l'écart à une
    référence. Expliquer « pourquoi ce lot est en dessous de la normale » demanderait une seconde
    décomposition.
+5. **L'état de notification n'est pas restitué.** Le tableau de bord montre les alertes, pas qui a été
+   prévenu ni quand. Le registre existe (`results/notifications/sent.csv`, `03` §7.1) mais n'est pas
+   importé : une alerte critique ouverte y apparaît identique, qu'elle ait été notifiée ou non.
+6. **Aucun contrôle de fraîcheur.** Rien ne garantit que le `.pbix` ouvert corresponde aux exports
+   courants (§6).
