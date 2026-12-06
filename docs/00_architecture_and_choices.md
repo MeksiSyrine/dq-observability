@@ -281,21 +281,3 @@ Mesures relevées dans `results/conversion_stats.json`.
 Le gain de 3,84× s'explique par le stockage colonnaire et l'encodage par dictionnaire : les colonnes
 très répétitives (`state`, `weather_condition`, les 13 colonnes booléennes) ne stockent chaque valeur
 qu'une fois, avec de simples références entières, le tout compressé en Snappy.
-
-## 5. Journal des décisions
-
-| Date | Décision | Raison |
-|---|---|---|
-| 2026-11-18 | Spark local + DuckDB en comparaison | Cohérence avec le cours, comparaison mesurée |
-| 2026-11-18 | Bronze en `string` | Mesurer la conformité sur le texte brut |
-| 2026-11-18 | Lots mensuels sur `start_time` | Pas de date d'ingestion dans les données |
-| 2026-11-18 | ANSI off | Un `cast` invalide doit donner `NULL` |
-| 2026-11-18 | Une passe Spark par lot, pas une passe groupée | 580,4 s contre 82,5 s, assumé : arrivée progressive, durée mesurée par lot, détection comparant chaque lot au précédent |
-| 2026-11-2x | Score par lot, pas par enregistrement | Par enregistrement, la complétude de 2017-06 tombait à 0,008 |
-| 2026-11-2x | Couverture publiée à côté de chaque taux | Une règle peut être parfaite sur 0,73 % des données |
-| 2026-11-2x | Trois références comparées, pas une choisie | Aucune n'est neutre : fixe → l'alerte ne se referme jamais ; glissante → elle s'efface alors que le défaut persiste |
-| 2026-11-25 | Notification à transport enfichable, mode à blanc par défaut | La logique de notification ne doit pas savoir comment le message voyage |
-| 2026-11-26 | PoC Kafka, après étiquetage de `v1.0` | La décision portait sur le risque, pas sur l'intérêt : une fois le plancher garanti, le PoC ne pouvait plus rien coûter |
-| 2026-11-26 | Explorateur généré et déterministe, sans framework | Un chiffre affiché doit être vérifiable, et la page doit s'ouvrir sans réseau |
-
-*(Ajuster les dates marquées `2026-11-2x` d'après l'historique git.)*
